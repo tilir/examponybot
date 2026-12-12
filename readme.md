@@ -1,68 +1,160 @@
-# Peer-review Exam Bot
+# ExamPonyBot
 
-This bot helps teachers organize peer-review exams for students.
+ExamPonyBot is a Telegram bot for running programming exams with peer review.
+It assigns each student a random variant of each question, collects answers,
+assigns them for review, and sends students feedback and preliminary grades.
+Users, questions, answers, and reviews are stored in SQLite. Each database
+supports one exam.
 
-## Installation & Running
+## Installation and setup
 
-### Standard Run
-For stable operation, run with your Telegram bot token:
+### Dependencies
 
-```bash
-./ponybot.rb -t "YOUR_TELEGRAM_BOT_TOKEN"
-```
-
-### Debug Mode
-For debugging with verbose output to both console and log file:
-
-```bash
-./ponybot.rb -t "YOUR_TELEGRAM_BOT_TOKEN" -v | tee log
-```
-
-## Exam Preparation
-
-### Creating Question Database
-Prepare exams offline using the ponymaker script. Example exam format is in the test folder.
+You need Git, Ruby 3.2 or newer, and Bundler. GitHub Actions uses Ruby 3.3.
+On Debian and Ubuntu, you can install these dependencies with APT.
 
 ```bash
-./ponymaker.rb -f test/example_exam.txt -o exam.db
-./ponybot.rb -t "YOUR_TELEGRAM_BOT_TOKEN" -v -d exam.db | tee log
+sudo apt update
+sudo apt install git ruby ruby-bundler
 ```
 
-## Using the Bot
+If Bundler builds native extensions from source, install a compiler and the
+Ruby headers. Building the `sqlite3` gem against the system SQLite library also
+requires the SQLite headers and `pkg-config`.
 
-### Registration
-1. First registered user becomes admin
-2. Students register through the bot
+```bash
+sudo apt install build-essential ruby-dev libsqlite3-dev pkg-config
+```
 
-### Teacher Commands
-- /addquestion - add exam questions
-- /startexam - begin exam (students can submit answers)
-- /startreview - start peer-review phase
-- /setgrades - finalize grading
-- /stopexam - end exam (enables new registrations)
-- /exit - shutdown bot gracefully
+Bundler installs all gems listed in the [Gemfile](Gemfile). They include
+`telegram-bot-ruby`, `sqlite3`, `json`, and `net-http-persistent` (`~> 2.9`).
+The test and lint tools include `rake`, `minitest` (6.1.0), `minitest-mock`,
+`minitest-reporters`, `rubocop`, and its plugins `rubocop-minitest`,
+`rubocop-performance`, and `rubocop-rake`. The bot accesses the database
+through the `sqlite3` gem, so the `sqlite3` command-line tool is optional.
 
-### For developers
-
-How to install gems and run tests
+### Install and start the bot
 
 ```bash
 git clone https://github.com/tilir/examponybot.git
 cd examponybot
+bundle config set --local path vendor/bundle
 bundle install
-bundle exec rake test TESTOPTS="-v"
 ```
 
-Alternative: running test group
+If your system provides Bundler as `bundle3.3`, use that command in place of
+`bundle` in the examples.
+
+Get a Telegram bot token from `@BotFather`. Start the bot with a new database,
+replacing `YOUR_BOT_TOKEN` with your token. The default database is `exam.db`
+in the current directory.
 
 ```bash
-bundle exec rake group[Smoke]
+bundle exec ruby ponybot.rb --token YOUR_BOT_TOKEN --database exam.db
 ```
 
-## Contributing
-We welcome pull requests!
+Open a private chat with the bot using the instructor's Telegram account and
+send `/register First Last`. The first user to register in an empty database
+becomes the administrator. Send `/addexam` and add questions before inviting
+students.
 
-Requirements:
-- Your MR must pass GitHub Actions pipeline
-- Follow existing code style
-- Maintain stability
+## Preparing questions
+
+Add questions in the chat with `/addquestion question_number variant_number text`.
+Number questions and variants consecutively, starting at 1. Each question
+must have the same number of variants. Reusing the same question and variant
+numbers replaces the question text.
+
+```text
+/addquestion 1 1 Explain how binary search works.
+/addquestion 1 2 Explain how linear search works.
+/addquestion 2 1 What is the time complexity of inserting at the start of an array?
+/addquestion 2 2 What is the time complexity of inserting at the start of a linked list?
+```
+
+The `/questions` command lists the questions and warns if the number of
+entries differs from the expected count.
+
+### Import questions from a file
+
+`ponymaker.rb` imports questions into SQLite offline. Start each question
+with a line containing `===` and separate its variants with lines containing
+`---`. A variant can span multiple lines. See the [example question
+file](test/example_exam.txt).
+
+```bash
+bundle exec ruby ponymaker.rb --file test/example_exam.txt --output exam.db
+```
+
+When importing into a new database, the script registers the Telegram ID
+specified in [ponymaker.rb](ponymaker.rb) as the administrator. To prepare
+a database for another instructor, set their Telegram ID in the script
+before importing. After the import, start the bot with the imported database
+and send `/addexam` from the instructor's account.
+
+## Running an exam
+
+1. **Register students.** After the instructor sends `/addexam`, students
+   send `/register First Last` in a private chat with the bot. Students who
+   register while the bot is accepting answers receive their questions
+   immediately.
+2. **Collect answers.** The instructor sends `/startexam`. The bot sends
+   questions to registered students. A student can submit an answer with
+   `/answer 1 Answer text`, for example. Submitting again replaces the
+   previous answer to that question.
+3. **Assign peer reviews.** The instructor sends `/startreview` to close
+   answer submissions and send out review assignments. Students who
+   submitted at least one answer are eligible to review. At least three
+   students must submit answers for each answer to go to two distinct peers.
+   A student can submit a review with `/review 7 8 Explanation of the grade`.
+   Here, `7` is the assignment ID from the bot's message and `8` is an
+   integer grade from 1 to 10.
+4. **Send grades.** The instructor sends `/setgrades` to close review
+   submissions. Students who submitted all their assigned reviews receive
+   feedback on their answers and a preliminary grade. The bot averages and
+   rounds the review scores for each answer, divides the sum by the total
+   number of exam questions, and rounds the result. Unanswered questions
+   and answers with no reviews contribute zero points.
+5. **Stop the exam.** The instructor sends `/stopexam` to stop the exam
+   and reopen registration. Use a new database file for the next exam.
+
+### Commands for students
+
+| Command | What it shows |
+| --- | --- |
+| `/help` | Help for your current role |
+| `/lookup_question 1` | Your assigned variant of question 1 |
+| `/lookup_answer 1` | Your saved answer to question 1 while the bot is accepting answers |
+| `/lookup_review 7` | Your submitted review for assignment 7 during the review phase |
+
+### Additional commands for instructors
+
+| Command | What it does |
+| --- | --- |
+| `/users` | Lists users and their Telegram IDs |
+| `/answerstat`, `/reviewstat` | Shows answer and review statistics |
+| `/answersof ID` | Shows a student's answers |
+| `/reviewsof ID` | Shows the reviews a student wrote |
+| `/reviewsfor ID` | Shows the reviews a student received |
+| `/dumpdb` | Sends a text dump of the database |
+| `/reload` | Reopens the database file |
+| `/exit` | Stops the bot process |
+
+For commands that take an `ID`, use the numeric Telegram ID listed by `/users`.
+
+## Tests
+
+The tests use a stand-in for the Telegram API and run without a bot token.
+[GitHub Actions](.github/workflows/test.yml) runs the full suite on Ruby 3.3
+on pushes to `master` and pull requests targeting `master`. You can also run
+the workflow manually from the Actions tab.
+
+```bash
+bundle exec rake test TESTOPTS="-v"
+bundle exec rake 'group[Smoke]'
+bundle exec rake lint
+```
+
+## License
+
+See [LICENSE](LICENSE) for the GNU Affero General Public License v3.

@@ -1,8 +1,10 @@
 # frozen_string_literal: true
 
 source 'https://rubygems.org'
+ruby '>= 3.2'
 gem 'json'
-gem 'minitest'
+gem 'minitest', '6.1.0'
+gem 'minitest-mock'
 gem 'minitest-reporters'
 gem 'net-http-persistent', '~> 2.9'
 gem 'rake'
