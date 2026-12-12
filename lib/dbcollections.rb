@@ -1,0 +1,382 @@
+# frozen_string_literal: true
+
+#------------------------------------------------------------------------------
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
+#------------------------------------------------------------------------------
+# SQLite collections for users, exams, questions, assignments, answers, and
+# reviews. Includes read-only queries for instructor reports.
+#------------------------------------------------------------------------------
+
+require_relative 'dbstructure'
+
+module DBCollections
+  class Users
+    include Enumerable
+
+    def initialize(db)
+      @db = db
+    end
+
+    def each
+      return enum_for(:each) unless block_given?
+
+      @db.execute('SELECT id, userid, username, privlevel FROM users').each do |row|
+        yield User.new(*row)
+      end
+      self
+    end
+
+    def empty?
+      @db.get_first_value('SELECT 1 FROM users LIMIT 1').nil?
+    end
+
+    def regular
+      @db.execute('SELECT id, userid, username, privlevel FROM users WHERE privlevel = ?', UserStates.to_i(:regular))
+         .map { |row| User.new(*row) }
+    end
+
+    def find_by_telegram_id(telegram_id)
+      row = @db.get_first_row('SELECT id, userid, username, privlevel FROM users WHERE userid = ?', telegram_id)
+      User.new(*row) if row
+    end
+
+    def upsert(telegram_id:, level:, name:)
+      raise ArgumentError, 'telegram_id, level and name must be provided' if telegram_id.nil? || level.nil? || name.nil?
+
+      level = UserStates.to_i(level) if level.is_a?(Symbol)
+      @db.transaction(:immediate) do
+        if find_by_telegram_id(telegram_id)
+          @db.execute('UPDATE users SET privlevel = ?, username = ? WHERE userid = ?', level, name, telegram_id)
+        else
+          @db.execute('INSERT INTO users (userid, privlevel, username) VALUES (?, ?, ?)', telegram_id, level, name)
+        end
+        find_by_telegram_id(telegram_id)
+      end
+    end
+
+    def update_name(id, name)
+      @db.transaction(:immediate) do
+        @db.execute('UPDATE users SET username = ? WHERE id = ?', name, id)
+        row = @db.get_first_row('SELECT id, userid, username, privlevel FROM users WHERE id = ?', id)
+        User.new(*row) if row
+      end
+    end
+  end
+
+  class Questions
+    include Enumerable
+
+    def initialize(db)
+      @db = db
+    end
+
+    def each
+      return enum_for(:each) unless block_given?
+
+      @db.execute('SELECT id, number, variant, question FROM questions').each do |row|
+        yield Question.new(*row)
+      end
+      self
+    end
+
+    def find_by_id(id)
+      row = @db.get_first_row('SELECT id, number, variant, question FROM questions WHERE id = ?', id)
+      Question.new(*row) if row
+    end
+
+    def find_for_user_question(user_question_id)
+      row = @db.get_first_row(<<~SQL, user_question_id)
+        SELECT q.id, q.number, q.variant, q.question
+        FROM questions q
+        JOIN userquestions uq ON uq.question = q.id
+        WHERE uq.id = ?
+      SQL
+      Question.new(*row) if row
+    end
+
+    def find_by_number_and_variant(number, variant)
+      row = @db.get_first_row(
+        'SELECT id, number, variant, question FROM questions WHERE number = ? AND variant = ?',
+        number, variant
+      )
+      Question.new(*row) if row
+    end
+
+    def upsert(number:, variant:, text:)
+      raise ArgumentError, 'number, variant and text must be provided' if number.nil? || variant.nil? || text.nil?
+
+      @db.transaction(:immediate) do
+        if find_by_number_and_variant(number, variant)
+          @db.execute('UPDATE questions SET question = ? WHERE number = ? AND variant = ?', text, number, variant)
+        else
+          @db.execute('INSERT INTO questions (number, variant, question) VALUES (?, ?, ?)', number, variant, text)
+        end
+        find_by_number_and_variant(number, variant)
+      end
+    end
+
+    def n_questions
+      @db.get_first_value('SELECT MAX(number) FROM questions')
+    end
+
+    def n_variants
+      @db.get_first_value('SELECT MAX(variant) FROM questions')
+    end
+  end
+
+  class Exams
+    def initialize(db)
+      @db = db
+    end
+
+    def empty?
+      @db.get_first_value('SELECT 1 FROM exams LIMIT 1').nil?
+    end
+
+    def find_by_name(name)
+      row = @db.get_first_row('SELECT id, state, name FROM exams WHERE name = ?', name)
+      Exam.new(*row) if row
+    end
+
+    def create(name)
+      raise ArgumentError, 'Exam name must be provided' if name.nil? || name.empty?
+
+      @db.transaction(:immediate) do
+        next unless empty?
+
+        @db.execute('INSERT INTO exams (state, name) VALUES (?, ?)', ExamStates.to_i(:stopped), name)
+        find_by_name(name)
+      end
+    end
+
+    def set_state(id, state)
+      @db.transaction(:immediate) do
+        @db.execute('UPDATE exams SET state = ? WHERE id = ?', ExamStates.to_i(state), id)
+        row = @db.get_first_row('SELECT id, state, name FROM exams WHERE id = ?', id)
+        Exam.new(*row) if row
+      end
+    end
+  end
+
+  class UserQuestions
+    def initialize(db)
+      @db = db
+    end
+
+    def all
+      @db.execute('SELECT id, exam, user, question FROM userquestions').map { |row| UserQuestion.new(*row) }
+    end
+
+    def find_by_id(id)
+      row = @db.get_first_row('SELECT id, exam, user, question FROM userquestions WHERE id = ?', id)
+      UserQuestion.new(*row) if row
+    end
+
+    def assign(exam_id:, user_id:, question_id:)
+      raise ArgumentError, 'question_id cannot be nil' if question_id.nil?
+
+      query = 'SELECT id, exam, user, question FROM userquestions WHERE exam = ? AND user = ? AND question = ?'
+      ids = [exam_id, user_id, question_id]
+      @db.transaction(:immediate) do
+        row = @db.get_first_row(query, *ids)
+        next UserQuestion.new(*row) if row
+
+        @db.execute('INSERT INTO userquestions (exam, user, question) VALUES (?, ?, ?)', *ids)
+        UserQuestion.new(*@db.get_first_row(query, *ids))
+      end
+    end
+
+    def find_for_user(exam_id:, user_id:, number:)
+      rows = @db.execute(<<~SQL, exam_id, user_id, number)
+        SELECT uq.id, uq.exam, uq.user, uq.question
+        FROM userquestions uq
+        JOIN questions q ON uq.question = q.id
+        WHERE uq.exam = ? AND uq.user = ? AND q.number = ?
+      SQL
+      raise "Found #{rows.size} questions for user #{user_id}, exam #{exam_id}, number #{number}" if rows.size > 1
+
+      UserQuestion.new(*rows.first) unless rows.empty?
+    end
+  end
+
+  class Answers
+    def initialize(db)
+      @db = db
+    end
+
+    def all
+      @db.execute('SELECT id, uqid, answer FROM answers').map { |row| Answer.new(*row) }
+    end
+
+    def find_by_user_question(user_question_id)
+      row = @db.get_first_row('SELECT id, uqid, answer FROM answers WHERE uqid = ?', user_question_id)
+      Answer.new(*row) if row
+    end
+
+    def upsert(user_question_id:, text:)
+      @db.transaction(:immediate) do
+        existing = find_by_user_question(user_question_id)
+        if existing
+          @db.execute('UPDATE answers SET answer = ? WHERE id = ?', text, existing.id)
+        else
+          @db.execute('INSERT INTO answers (uqid, answer) VALUES (?, ?)', user_question_id, text)
+        end
+        find_by_user_question(user_question_id)
+      end
+    end
+
+    def for_user(user_id)
+      @db.execute(<<~SQL, user_id).map { |row| Answer.new(*row) }
+        SELECT a.id, a.uqid, a.answer FROM answers a
+        JOIN userquestions uq ON uq.id = a.uqid
+        WHERE uq.user = ?
+      SQL
+    end
+
+    def users_with_answers
+      @db.execute(<<~SQL).map { |row| User.new(*row) }
+        SELECT DISTINCT u.id, u.userid, u.username, u.privlevel FROM users u
+        JOIN userquestions uq ON u.id = uq.user
+        JOIN answers a ON uq.id = a.uqid
+      SQL
+    end
+  end
+
+  class ReviewAssignments
+    def initialize(db)
+      @db = db
+    end
+
+    def assign(reviewer_id:, user_question_id:)
+      query = 'SELECT id, reviewer, uqid FROM userreviews WHERE reviewer = ? AND uqid = ?'
+      @db.transaction(:immediate) do
+        row = @db.get_first_row(query, reviewer_id, user_question_id)
+        unless row
+          @db.execute('INSERT INTO userreviews (reviewer, uqid) VALUES (?, ?)', reviewer_id, user_question_id)
+          row = @db.get_first_row(query, reviewer_id, user_question_id)
+        end
+        ReviewAssignment.new(*row)
+      end
+    end
+
+    def find_for_reviewer(id, reviewer_id:)
+      row = @db.get_first_row(
+        'SELECT id, reviewer, uqid FROM userreviews WHERE id = ? AND reviewer = ?',
+        id, reviewer_id
+      )
+      ReviewAssignment.new(*row) if row
+    end
+
+    def for_reviewer(reviewer_id)
+      @db.execute('SELECT id, reviewer, uqid FROM userreviews WHERE reviewer = ?', reviewer_id)
+         .map { |row| ReviewAssignment.new(*row) }
+    end
+
+    def count_for_reviewer(reviewer_id)
+      @db.get_first_value('SELECT COUNT(*) FROM userreviews WHERE reviewer = ?', reviewer_id)
+    end
+  end
+
+  class Reviews
+    def initialize(db)
+      @db = db
+    end
+
+    def upsert(assignment_id:, grade:, text:)
+      @db.transaction(:immediate) do
+        existing = find_by_assignment(assignment_id)
+        if existing
+          @db.execute('UPDATE reviews SET grade = ?, review = ? WHERE id = ?', grade, text, existing.id)
+        else
+          @db.execute('INSERT INTO reviews (revid, grade, review) VALUES (?, ?, ?)', assignment_id, grade, text)
+        end
+        find_by_assignment(assignment_id)
+      end
+    end
+
+    def find_by_assignment(assignment_id)
+      row = @db.get_first_row('SELECT id, revid, grade, review FROM reviews WHERE revid = ?', assignment_id)
+      Review.new(*row) if row
+    end
+
+    def for_user_question(user_question_id)
+      @db.execute(<<~SQL, user_question_id).map { |row| Review.new(*row) }
+        SELECT r.id, r.revid, r.grade, r.review FROM reviews r
+        JOIN userreviews ur ON r.revid = ur.id
+        WHERE ur.uqid = ?
+      SQL
+    end
+
+    def for_reviewer(reviewer_id)
+      @db.execute(<<~SQL, reviewer_id).map { |row| Review.new(*row) }
+        SELECT r.id, r.revid, r.grade, r.review FROM reviews r
+        JOIN userreviews ur ON r.revid = ur.id
+        WHERE ur.reviewer = ?
+      SQL
+    end
+
+    def count_for_reviewer(reviewer_id)
+      @db.get_first_value(<<~SQL, reviewer_id)
+        SELECT COUNT(r.id) FROM reviews r
+        JOIN userreviews ur ON r.revid = ur.id
+        WHERE ur.reviewer = ?
+      SQL
+    end
+  end
+
+  class ExamReports
+    def initialize(db)
+      @db = db
+    end
+
+    ANSWER_STATS = <<~SQL
+      SELECT u.userid, u.username, COUNT(a.id), GROUP_CONCAT(DISTINCT uq.question)
+      FROM users u
+      JOIN userquestions uq ON u.id = uq.user
+      JOIN answers a ON uq.id = a.uqid
+      WHERE u.privlevel = ?
+      GROUP BY u.id
+    SQL
+
+    def answer_stats
+      @db.execute(ANSWER_STATS, UserStates.to_i(:regular)).map do |telegram_id, username, total, question_ids|
+        { telegram_id: telegram_id, username: username, total_answers: total,
+          answered_questions: question_ids&.split(',')&.map(&:to_i) || [] }
+      end
+    end
+
+    REVIEW_STATS = <<~SQL
+      SELECT u.userid, u.username, COUNT(r.id), GROUP_CONCAT(DISTINCT ur.uqid)
+      FROM users u
+      JOIN userreviews ur ON u.id = ur.reviewer
+      JOIN reviews r ON ur.id = r.revid
+      WHERE u.privlevel = ?
+      GROUP BY u.id
+    SQL
+
+    def review_stats
+      @db.execute(REVIEW_STATS, UserStates.to_i(:regular)).map do |telegram_id, username, total, answer_ids|
+        { telegram_id: telegram_id, username: username, total_reviews: total,
+          reviewed_answers: answer_ids&.split(',')&.map(&:to_i) || [] }
+      end
+    end
+
+    RECEIVED_REVIEWS = <<~SQL
+      SELECT r.id, r.grade, r.review, rev.username, q.number
+      FROM reviews r
+      JOIN userreviews ur ON r.revid = ur.id
+      JOIN users rev ON ur.reviewer = rev.id
+      JOIN userquestions uq ON ur.uqid = uq.id
+      JOIN users target ON uq.user = target.id
+      JOIN questions q ON uq.question = q.id
+      WHERE target.userid = ?
+    SQL
+
+    def reviews_received(telegram_id)
+      @db.execute(RECEIVED_REVIEWS, telegram_id).map do |id, grade, text, reviewer_name, question|
+        { id: id, grade: grade, text: text, reviewer_name: reviewer_name, question: question }
+      end
+    end
+  end
+end

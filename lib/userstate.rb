@@ -1,14 +1,10 @@
 # frozen_string_literal: true
 
 #------------------------------------------------------------------------------
-#
-# Telegram bot for peering exam on programming
-# Licensed after GNU GPL v3
-#
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
 #------------------------------------------------------------------------------
-#
-# Possible user states with reverse mapping
-#
+# Maps stored user privilege codes to Ruby symbols and back.
 #------------------------------------------------------------------------------
 
 module UserStates

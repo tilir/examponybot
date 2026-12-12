@@ -1,14 +1,10 @@
 # frozen_string_literal: true
 
 #------------------------------------------------------------------------------
-#
-# Telegram bot for peering exam on programming
-# Licensed after GNU GPL v3
-#
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
 #------------------------------------------------------------------------------
-#
-# Bot handlers
-#
+# Handles Telegram commands and coordinates the exam workflow.
 #------------------------------------------------------------------------------
 
 require 'tempfile'
@@ -57,13 +53,11 @@ class Handler
       end
 
       # we need to register priviledged users even if no exams
-      if @dbl.exams.empty?
+      exam = exam_record
+      unless exam
         @api.send_message(chat_id: @tguser.id, text: 'No exam to register')
         return
       end
-
-      # TODO: rework this to accept multiple exams
-      exam = Exam.new(@dbl, 'exam')
 
       if %i[reviewing grading].include?(exam.state)
         @api.send_message(chat_id: @tguser.id, text: 'Exam not accepting registers now: it is reviewing or grading')
@@ -71,7 +65,7 @@ class Handler
       end
 
       user = register_user(@tguser.id, name)
-      return if exam.state == :stopped
+      return unless exam.state == :answering && user&.regular?
 
       assign_questions(user, exam)
     end
@@ -82,17 +76,21 @@ class Handler
 
     private
 
+    def exam_record
+      @dbl.exams.find_by_name('exam')
+    end
+
     def determine_name(name)
       name.empty? ? (@tguser.username || @tguser.id.to_s) : name
     end
 
     def register_user(userid, name)
-      existing_user = @dbl.users.get_user_by_id(userid)
+      existing_user = @dbl.users.find_by_telegram_id(userid)
       handle_existing_or_new_user(existing_user, userid, name)
     end
 
     def create_privileged_user(userid, name)
-      User.new(@dbl, userid, :privileged, name).tap do
+      @dbl.users.upsert(telegram_id: userid, level: :privileged, name: name).tap do
         log_registration(userid, name, 'privileged')
       end
     end
@@ -110,14 +108,14 @@ class Handler
         log_already_registered(userid, name)
         nil
       else
-        User.new(@dbl, userid, :regular, name).tap do
+        @dbl.users.update_name(user.id, name).tap do
           log_name_change(userid, user.username, name)
         end
       end
     end
 
     def create_regular_user(userid, name)
-      User.new(@dbl, userid, :regular, name).tap do
+      @dbl.users.upsert(telegram_id: userid, level: :regular, name: name).tap do
         log_registration(userid, name, 'regular')
       end
     end
@@ -145,8 +143,9 @@ class Handler
 
       (1..n_questions).each do |n|
         variant = prng.rand(1..n_variants)
-        question = Question.new(@dbl, n, variant)
-        UserQuestion.new(@dbl, exam.id, user.id, question.id)
+        question = @dbl.questions.find_by_number_and_variant(n, variant)
+        raise "Question #{n}/#{variant} not found" unless question
+        @dbl.user_questions.assign(exam_id: exam.id, user_id: user.id, question_id: question.id)
         send_question(user, question)
       end
     end
@@ -227,9 +226,8 @@ class Handler
   class PrivilegedCommand < Command
     # interface commands
     def users
-      allu = @dbl.users.all
       @api.send_message(chat_id: @tguser.id, text: '--- all users ---')
-      allu.each do |usr|
+      @dbl.users.each do |usr|
         @api.send_message(chat_id: @tguser.id, text: "#{usr.userid} #{usr.username} #{usr.privlevel}")
       end
       @api.send_message(chat_id: @tguser.id, text: '---')
@@ -244,15 +242,15 @@ class Handler
       t = m[3]
 
       Logger.print "add_question broken into: #{n} #{v} #{t}"
-      Question.new(@dbl, n, v, t)
+      @dbl.questions.upsert(number: n, variant: v, text: t)
       @api.send_message(chat_id: @tguser.id, text: 'question added or updated')
     end
 
     def questions
-      allq = @dbl.questions.all
+      allq = @dbl.questions.to_a
       @api.send_message(chat_id: @tguser.id, text: '--- all questions ---')
       allq.each do |qst|
-        @api.send_message(chat_id: @tguser.id, text: "#{qst.number} #{qst.variant} #{qst.question}")
+        @api.send_message(chat_id: @tguser.id, text: "#{qst.number} #{qst.variant} #{qst.text}")
       end
       @api.send_message(chat_id: @tguser.id, text: '---')
 
@@ -264,8 +262,7 @@ class Handler
     end
 
     def addexam(_rest = '')
-      if @dbl.exams.empty?
-        Exam.new(@dbl, 'exam')
+      if @dbl.exams.create('exam')
         @api.send_message(chat_id: @tguser.id, text: 'Exam added')
       else
         @api.send_message(chat_id: @tguser.id, text: 'Exam already exists, currently only one exam possible')
@@ -273,43 +270,45 @@ class Handler
     end
 
     def startexam(_rest = '')
-      exam = Exam.new(@dbl, 'exam')
+      exam = exam_record || @dbl.exams.create('exam')
+      raise 'Currently only single exam supported' unless exam
+
       if exam.state != :stopped
         @api.send_message(chat_id: @tguser.id, text: 'Exam currently not in stopped mode')
         return
       end
-      exam.set_state(:answering)
+      @dbl.exams.set_state(exam.id, :answering)
       @api.send_message(chat_id: @tguser.id, text: 'Exam started, sending questions')
-      @dbl.users.all_nonpriv.each { |dbuser| assign_questions(dbuser, exam) }
+      @dbl.users.regular.each { |dbuser| assign_questions(dbuser, exam) }
     end
 
     def stopexam(_rest = '')
-      if @dbl.exams.empty?
+      exam = exam_record
+      unless exam
         @api.send_message(chat_id: @tguser.id, text: 'No exam to stop')
         return
       end
-      exam = Exam.new(@dbl, 'exam')
       if exam.state == :stopped
         @api.send_message(chat_id: @tguser.id, text: 'Exam already stopped')
         return
       end
-      exam.set_state(:stopped)
+      @dbl.exams.set_state(exam.id, :stopped)
       @api.send_message(chat_id: @tguser.id, text: 'Exam stopped')
     end
 
     def startreview(_rest = '')
-      if @dbl.exams.empty?
+      exam = exam_record
+      unless exam
         @api.send_message(chat_id: @tguser.id, text: 'No exam to start review')
         return
       end
-      exam = Exam.new(@dbl, 'exam')
       if exam.state != :answering
         @api.send_message(chat_id: @tguser.id, text: 'Exam currently not in answering mode')
         return
       end
-      exam.set_state(:reviewing)
+      @dbl.exams.set_state(exam.id, :reviewing)
 
-      allu = @dbl.answers.all_answered_users
+      allu = @dbl.answers.users_with_answers
       if allu.nil?
         @api.send_message(chat_id: @tguser.id, text: 'No answered users yet')
         return
@@ -330,26 +329,26 @@ class Handler
     end
 
     def setgrades(_rest = '')
-      if @dbl.exams.empty?
+      exam = exam_record
+      unless exam
         @api.send_message(chat_id: @tguser.id, text: 'No exam to set grades')
         return
       end
-      exam = Exam.new(@dbl, 'exam')
       if exam.state != :reviewing
         @api.send_message(chat_id: @tguser.id, text: 'Exam currently not in reviewing mode')
         return
       end
-      exam.set_state(:grading)
+      @dbl.exams.set_state(exam.id, :grading)
 
       nn = @dbl.questions.n_questions
 
       qualified = qualify_users(@api, @tguser)
       qualified.each do |user|
         totalgrade = 0
-        answs = user.all_answers
+        answs = @dbl.answers.for_user(user.id)
         answs.each do |answ|
-          allrevs = answ.all_reviews
-          qst = answ.to_question
+          allrevs = @dbl.reviews.for_user_question(answ.user_question_id)
+          qst = @dbl.questions.find_for_user_question(answ.user_question_id)
           if allrevs.empty?
             @api.send_message(chat_id: user.userid, text: "Sorry, answer to question #{qst.number} had no reviews")
             next
@@ -357,13 +356,13 @@ class Handler
           txt = <<~TXT
             Reviews for your question #{qst.number}
             --- Question text ---
-            #{qst.question}
+            #{qst.text}
           TXT
           @api.send_message(chat_id: user.userid, text: txt)
           allrevs.each do |rev|
             txt = <<~TXT
               --- Review text ---
-              #{rev.review}
+              #{rev.text}
               -------------------
               Review grade: #{rev.grade}
             TXT
@@ -377,7 +376,7 @@ class Handler
     end
 
     def answerstat(_rest = '')
-      stat = @dbl.answers.user_answer_stats
+      stat = @dbl.reports.answer_stats
 
       apitext = stat.map do |student|
         <<~REPORT
@@ -398,20 +397,19 @@ class Handler
         @api.send_message(chat_id: @tguser.id, text: 'Wrong command format: specify tgid')
         return
       end
-      dbuser = @dbl.users.get_user_by_id(tgid)
+      dbuser = @dbl.users.find_by_telegram_id(tgid)
       unless dbuser
         @api.send_message(chat_id: @tguser.id, text: "No such user: #{tgid}")
         return
       end
-      user = User.from_db_user(@dbl, dbuser)
-      apitext = user.all_answers.map do |dbansw|
-        dbqst = @dbl.answers.uqid_to_question(dbansw.uqid)
+      apitext = @dbl.answers.for_user(dbuser.id).map do |dbansw|
+        dbqst = @dbl.questions.find_for_user_question(dbansw.user_question_id)
         <<~REPORT
           Question:
           ---
-          #{dbqst.question}
+          #{dbqst.text}
           ---
-          #{dbansw.answer}
+          #{dbansw.text}
         REPORT
       end.join("\n")
 
@@ -423,7 +421,7 @@ class Handler
     end
 
     def reviewstat(_rest = '')
-      stat = @dbl.reviews.user_review_stats
+      stat = @dbl.reports.review_stats
       apitext = stat.map do |student|
         <<~REPORT
           Student: @#{student[:username]} (#{student[:telegram_id]})
@@ -443,26 +441,28 @@ class Handler
         @api.send_message(chat_id: @tguser.id, text: 'Wrong command format: specify tgid')
         return
       end
-      dbuser = @dbl.users.get_user_by_id(tgid)
+      dbuser = @dbl.users.find_by_telegram_id(tgid)
       unless dbuser
         @api.send_message(chat_id: @tguser.id, text: "No such user: #{tgid}")
         return
       end
-      apitext = @dbl.reviews.tguser_reviews(tgid).map do |dbreview|
-        uqid = @dbl.reviews.urid_to_uqid(dbuser.id, dbreview.user_review_id)
-        dbansw = @dbl.answers.uqid_to_answer(uqid)
-        dbqst = @dbl.answers.uqid_to_question(uqid)
+      apitext = @dbl.reviews.for_reviewer(dbuser.id).filter_map do |dbreview|
+        assignment = @dbl.review_assignments.find_for_reviewer(dbreview.assignment_id, reviewer_id: dbuser.id)
+        next unless assignment
+
+        dbansw = @dbl.answers.find_by_user_question(assignment.user_question_id)
+        dbqst = @dbl.questions.find_for_user_question(assignment.user_question_id)
         next if dbansw.nil? || dbqst.nil?
 
         <<~REPORT
           Review:
           ---
-          #{dbqst.question}
+          #{dbqst.text}
           ---
-          #{dbansw.answer}
+          #{dbansw.text}
           ---
           Grade: #{dbreview.grade}
-          Text: #{dbreview.review}
+          Text: #{dbreview.text}
         REPORT
       end.join("\n")
 
@@ -476,11 +476,9 @@ class Handler
         @api.send_message(chat_id: @tguser.id, text: 'Wrong command format: specify tgid')
         return
       end
-      reviews = @dbl.reviews.detailed_reviews_for_user(tgid)
+      reviews = @dbl.reports.reviews_received(tgid)
 
       apitext = reviews.map do |review|
-        revtgid = review[:reviewer]
-        dbuser = @dbl.users.get_user_by_id(revtgid)
         <<~REVIEW
           *Review ##{review[:id]}*
           ---
@@ -488,7 +486,7 @@ class Handler
           #{review[:text]}
 
           *Grade*: #{review[:grade]}
-          *From*: #{dbuser.username}
+          *From*: #{review[:reviewer_name]}
           ---
         REVIEW
       end.join("\n")
@@ -529,18 +527,16 @@ class Handler
 
     # utils
     def qualify_users(api, tguser)
-      allu = @dbl.answers.all_answered_users
+      allu = @dbl.answers.users_with_answers
       if allu.nil?
         api.send_message(chat_id: tguser.id, text: 'No answered users yet')
         return []
       end
 
       qualified = []
-      allu.each do |dbuser|
-        user = User.from_db_user(@dbl, dbuser)
-        userrevs = user.review_count
-        assignments = @dbl.reviews.get_review_assignments(dbuser.userid)
-        userreq = assignments.size
+      allu.each do |user|
+        userrevs = @dbl.reviews.count_for_reviewer(user.id)
+        userreq = @dbl.review_assignments.count_for_reviewer(user.id)
         if userrevs < userreq
           txt = <<~TXT
             You haven't done your reviewing due.
@@ -563,18 +559,17 @@ class Handler
       (grade.to_f / allrevs.length).round
     end
 
-    def send_reviewing_task(api, _tguser, dbuser, reviewer)
-      student = User.from_db_user(@dbl, dbuser)
-      answs = student.all_answers
+    def send_reviewing_task(api, _tguser, student, reviewer)
+      answs = @dbl.answers.for_user(student.id)
       Logger.print "got #{answs.length} answers to review from #{student.userid}"
 
       answs.each do |ans|
-        review = UserReview.new(@dbl, reviewer.id, ans.uqid)
-        qst = ans.to_question
+        review = @dbl.review_assignments.assign(reviewer_id: reviewer.id, user_question_id: ans.user_question_id)
+        qst = @dbl.questions.find_for_user_question(ans.user_question_id)
         txt = <<~TXT
           Review assignment: #{review.id}
           --- Question ---
-          #{qst.question}
+          #{qst.text}
           --- Answer ---
           #{ans.text}
         TXT
@@ -607,11 +602,11 @@ class Handler
 
   class NonPrivilegedCommand < Command
     def answer(rest = '')
-      if @dbl.exams.empty?
+      exam = exam_record
+      unless exam
         @api.send_message(chat_id: @tguser.id, text: 'No exam to send answer')
         return
       end
-      exam = Exam.new(@dbl, 'exam')
       if exam.state != :answering
         @api.send_message(chat_id: @tguser.id, text: 'Exam not accepting answers now')
         return
@@ -631,16 +626,14 @@ class Handler
 
       return unless check_question_number(n)
 
-      dbuser = @dbl.users.get_user_by_id(@tguser.id)
-      user = User.from_db_user(@dbl, dbuser)
-      uqst = user.nth_question(exam.id, n)
+      uqst = assigned_question(exam, n)
 
       if uqst.nil?
         @api.send_message(chat_id: @tguser.id, text: "You don't have this question yet.")
         return
       end
 
-      answ = @dbl.answers.create_or_update(uqst.id, t)
+      answ = @dbl.answers.upsert(user_question_id: uqst.id, text: t)
       raise 'uqid changed in process' unless answ.user_question_id == uqst.id
 
       @api.send_message(chat_id: @tguser.id, text: "Answer recorded to #{uqst.id}")
@@ -653,28 +646,27 @@ class Handler
 
       return unless check_question_number(n)
 
-      if @dbl.exams.empty?
+      exam = exam_record
+      unless exam
         @api.send_message(chat_id: @tguser.id, text: 'No exam to lookup')
         return
       end
 
-      exam = Exam.new(@dbl, 'exam')
-      dbuser = User.new(@dbl, @tguser.id)
-      uqst = dbuser.nth_question(exam.id, n)
+      uqst = assigned_question(exam, n)
 
       if uqst.nil?
         @api.send_message(chat_id: @tguser.id, text: "You don't have this question yet.")
         return
       end
 
-      qst = uqst.to_question
+      qst = @dbl.questions.find_by_id(uqst.question_id)
 
       if qst.nil?
         @api.send_message(chat_id: @tguser.id, text: "You don't have this question yet.")
         return
       end
 
-      @api.send_message(chat_id: @tguser.id, text: qst.question)
+      @api.send_message(chat_id: @tguser.id, text: qst.text)
     end
 
     def lookup_answer(rest = '')
@@ -689,27 +681,26 @@ class Handler
 
       return unless check_question_number n
 
-      if @dbl.exams.empty?
+      exam = exam_record
+      unless exam
         @api.send_message(chat_id: @tguser.id, text: 'No exam to lookup')
         return
       end
 
-      exam = Exam.new(@dbl, 'exam')
 
       if exam.state != :answering
         @api.send_message(chat_id: @tguser.id, text: 'Exam not accepting answers now')
         return
       end
 
-      dbuser = User.new(@dbl, @tguser.id)
-      uqst = dbuser.nth_question(exam.id, n)
+      uqst = assigned_question(exam, n)
 
       if uqst.nil?
         @api.send_message(chat_id: @tguser.id, text: "You don't have this question yet.")
         return
       end
 
-      answ = uqst.to_answer
+      answ = @dbl.answers.find_by_user_question(uqst.id)
 
       if answ.nil?
         @api.send_message(chat_id: @tguser.id, text: "You haven't answered yet.")
@@ -720,12 +711,12 @@ class Handler
     end
 
     def review(rest = '')
-      if @dbl.exams.empty?
+      exam = exam_record
+      unless exam
         @api.send_message(chat_id: @tguser.id, text: 'No exam to post review')
         return
       end
 
-      exam = Exam.new(@dbl, 'exam')
 
       if exam.state != :reviewing
         @api.send_message(chat_id: @tguser.id, text: 'Exam not accepting reviews now')
@@ -751,19 +742,18 @@ class Handler
         return
       end
 
-      dbuser = User.new(@dbl, @tguser.id)
-      uqid = dbuser.to_userquestion(urid)
-      if uqid.nil?
+      dbuser = @dbl.users.find_by_telegram_id(@tguser.id)
+      assignment = @dbl.review_assignments.find_for_reviewer(urid, reviewer_id: dbuser.id)
+      unless assignment
         @api.send_message(chat_id: @tguser.id, text: "#{urid} is not your review assignment")
         return
       end
 
-      Review.new(@dbl, urid, g, t)
+      @dbl.reviews.upsert(assignment_id: assignment.id, grade: g, text: t)
       @api.send_message(chat_id: @tguser.id, text: "Review assignment #{urid} recorded/updated")
 
-      assignments = @dbl.reviews.get_review_assignments(@tguser.id)
-      userreq = assignments.size
-      userrevs = dbuser.review_count
+      userreq = @dbl.review_assignments.count_for_reviewer(dbuser.id)
+      userrevs = @dbl.reviews.count_for_reviewer(dbuser.id)
       @api.send_message(chat_id: @tguser.id, text: "You sent #{userrevs} out of #{userreq} required reviews")
     end
 
@@ -772,25 +762,25 @@ class Handler
       m = rest.match(re).to_a
       urid = m[1].to_i
 
-      if @dbl.exams.empty?
+      exam = exam_record
+      unless exam
         @api.send_message(chat_id: @tguser.id, text: 'No exam to post review')
         return
       end
 
-      exam = Exam.new(@dbl, 'exam')
 
       if exam.state != :reviewing
         @api.send_message(chat_id: @tguser.id, text: 'Exam not accepting reviews now')
         return
       end
 
-      dbuser = User.new(@dbl, @tguser.id)
-      uqid = dbuser.to_userquestion(urid)
-      if uqid.nil?
+      dbuser = @dbl.users.find_by_telegram_id(@tguser.id)
+      assignment = @dbl.review_assignments.find_for_reviewer(urid, reviewer_id: dbuser.id)
+      unless assignment
         @api.send_message(chat_id: @tguser.id, text: "#{urid} is not your review assignment")
         return
       end
-      review = Review.new(@dbl, urid)
+      review = @dbl.reviews.find_by_assignment(assignment.id)
       if review.nil?
         @api.send_message(chat_id: @tguser.id, text: "#{urid} review not found")
         return
@@ -799,6 +789,11 @@ class Handler
     end
 
     private
+
+    def assigned_question(exam, number)
+      user = @dbl.users.find_by_telegram_id(@tguser.id)
+      @dbl.user_questions.find_for_user(exam_id: exam.id, user_id: user.id, number: number)
+    end
 
     def check_question_number(n)
       nn = @dbl.questions.n_questions
@@ -850,7 +845,7 @@ class Handler
   private
 
   def get_command(api, tguser)
-    dbuser = @dbl.users.get_user_by_id(tguser.id)
+    dbuser = @dbl.users.find_by_telegram_id(tguser.id)
 
     # case when no user present
     return Command.new(api, tguser, @dbl) unless dbuser

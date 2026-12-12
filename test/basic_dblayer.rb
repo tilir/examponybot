@@ -1,14 +1,10 @@
 # frozen_string_literal: true
 
 #------------------------------------------------------------------------------
-#
-# Telegram bot for peering exam on programming
-# Licensed after GNU GPL v3
-#
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
 #------------------------------------------------------------------------------
-#
-# Basic tests for dblayer
-#
+# Integration tests for the database collections using in-memory SQLite.
 #------------------------------------------------------------------------------
 
 require 'minitest/autorun'
@@ -25,19 +21,19 @@ describe 'Database Layer' do
 
   describe 'User operations' do
     it 'adds and retrieves a user' do
-      user = User.new(@db, 123, UserStates.to_i(:regular), 'Alice')
+      user = @db.users.upsert(telegram_id: 123, level: UserStates.to_i(:regular), name: 'Alice')
 
       assert_kind_of Integer, user.id
 
-      found = @db.users.get_user_by_id(123)
+      found = @db.users.find_by_telegram_id(123)
 
       assert_equal 'Alice', found.username
       assert_equal UserStates.to_i(:regular), found.privlevel
     end
 
     it 'updates existing user' do
-      user1 = User.new(@db, 123, UserStates.to_i(:regular), 'Alice')
-      user2 = User.new(@db, 123, UserStates.to_i(:privileged), 'Alice Updated')
+      user1 = @db.users.upsert(telegram_id: 123, level: UserStates.to_i(:regular), name: 'Alice')
+      user2 = @db.users.upsert(telegram_id: 123, level: UserStates.to_i(:privileged), name: 'Alice Updated')
 
       assert_equal user1.id, user2.id
       assert_equal 'Alice Updated', user2.username
@@ -47,15 +43,15 @@ describe 'Database Layer' do
 
   describe 'Question operations' do
     it 'adds and finds a question' do
-      q = Question.new(@db, 1, 1, 'What is Ruby?')
-      found = @db.questions.find(1, 1)
+      q = @db.questions.upsert(number: 1, variant: 1, text: 'What is Ruby?')
+      found = @db.questions.find_by_number_and_variant(1, 1)
 
-      assert_equal q.text, found.question
+      assert_equal q.text, found.text
     end
 
     it 'updates existing question' do
-      q1 = Question.new(@db, 1, 1, 'Old text')
-      q2 = Question.new(@db, 1, 1, 'New text')
+      q1 = @db.questions.upsert(number: 1, variant: 1, text: 'Old text')
+      q2 = @db.questions.upsert(number: 1, variant: 1, text: 'New text')
 
       assert_equal q1.id, q2.id
       assert_equal 'New text', q2.text
@@ -64,11 +60,11 @@ describe 'Database Layer' do
 
   describe 'Exam operations' do
     it 'creates and manages exams' do
-      exam = Exam.new(@db, 'Final Exam')
+      exam = @db.exams.create('Final Exam')
 
       assert_equal :stopped, exam.state
 
-      exam.set_state(:answering)
+      exam = @db.exams.set_state(exam.id, :answering)
 
       assert_equal :answering, exam.state
     end
@@ -76,20 +72,20 @@ describe 'Database Layer' do
 
   describe 'UserQuestion operations' do
     before do
-      @user = User.new(@db, 1, UserStates.to_i(:regular), 'Test User')
-      @question = Question.new(@db, 1, 1, 'Q?')
-      @exam = Exam.new(@db, 'Test Exam')
+      @user = @db.users.upsert(telegram_id: 1, level: UserStates.to_i(:regular), name: 'Test User')
+      @question = @db.questions.upsert(number: 1, variant: 1, text: 'Q?')
+      @exam = @db.exams.create('Test Exam')
     end
 
     it 'links user with question' do
-      uq = UserQuestion.new(@db, @exam.id, @user.id, @question.id)
+      uq = @db.user_questions.assign(exam_id: @exam.id, user_id: @user.id, question_id: @question.id)
 
       assert_equal @question.id, uq.question_id
     end
 
     it 'finds user questions by number' do
-      UserQuestion.new(@db, @exam.id, @user.id, @question.id)
-      found = @db.user_questions.user_nth_question(@exam.id, @user.id, 1)
+      @db.user_questions.assign(exam_id: @exam.id, user_id: @user.id, question_id: @question.id)
+      found = @db.user_questions.find_for_user(exam_id: @exam.id, user_id: @user.id, number: 1)
 
       assert_equal @question.id, found.question_id
     end
@@ -97,47 +93,47 @@ describe 'Database Layer' do
 
   describe 'Answer operations' do
     before do
-      user = User.new(@db, 1, 1, 'U')
-      question = Question.new(@db, 1, 1, 'Q')
-      exam = Exam.new(@db, 'E')
-      @uq = UserQuestion.new(@db, exam.id, user.id, question.id)
+      user = @db.users.upsert(telegram_id: 1, level: 1, name: 'U')
+      question = @db.questions.upsert(number: 1, variant: 1, text: 'Q')
+      exam = @db.exams.create('E')
+      @uq = @db.user_questions.assign(exam_id: exam.id, user_id: user.id, question_id: question.id)
     end
 
     it 'records and finds answers' do
-      answer = Answer.new(@db, @uq.id, '42')
+      answer = @db.answers.upsert(user_question_id: @uq.id, text: '42')
 
       assert_equal '42', answer.text
 
       found = @db.answers.find_by_user_question(@uq.id)
 
-      assert_equal answer.answer, found.answer
+      assert_equal answer.text, found.text
     end
   end
 
   describe 'Review operations' do
     before do
-      user = User.new(@db, 1, 1, 'Student')
-      reviewer = User.new(@db, 2, UserStates.to_i(:privileged), 'Teacher')
-      question = Question.new(@db, 1, 1, 'Q')
-      exam = Exam.new(@db, 'E')
-      @uq = UserQuestion.new(@db, exam.id, user.id, question.id)
-      @assignment = UserReview.new(@db, reviewer.id, @uq.id)
+      user = @db.users.upsert(telegram_id: 1, level: 1, name: 'Student')
+      reviewer = @db.users.upsert(telegram_id: 2, level: UserStates.to_i(:privileged), name: 'Teacher')
+      question = @db.questions.upsert(number: 1, variant: 1, text: 'Q')
+      exam = @db.exams.create('E')
+      @uq = @db.user_questions.assign(exam_id: exam.id, user_id: user.id, question_id: question.id)
+      @assignment = @db.review_assignments.assign(reviewer_id: reviewer.id, user_question_id: @uq.id)
     end
 
     it 'creates and queries reviews' do
-      review = Review.new(@db, @assignment.id, 5, 'Good work')
+      review = @db.reviews.upsert(assignment_id: @assignment.id, grade: 5, text: 'Good work')
 
       assert_equal 5, review.grade
 
-      found = @db.reviews.query_review(@assignment.id)
+      found = @db.reviews.find_by_assignment(@assignment.id)
 
-      assert_equal review.text, found.review
+      assert_equal review.text, found.text
     end
 
     it 'counts reviews per reviewer' do
-      Review.new(@db, @assignment.id, 4, 'Not bad')
+      @db.reviews.upsert(assignment_id: @assignment.id, grade: 4, text: 'Not bad')
 
-      assert_equal 1, @db.reviews.nreviews(@assignment.reviewer_id)
+      assert_equal 1, @db.reviews.count_for_reviewer(@assignment.reviewer_id)
     end
   end
 end

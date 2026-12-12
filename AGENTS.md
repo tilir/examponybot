@@ -1,0 +1,49 @@
+# Working on ExamPonyBot
+
+ExamPonyBot is a Ruby Telegram bot for peer-reviewed exams. Each SQLite
+database supports one exam. See [the README](readme.md) for setup and the
+instructor and student workflows.
+
+## Code map
+
+- `ponybot.rb` starts the Telegram client. `lib/handlers.rb` handles commands
+  and exam workflows.
+- `ponymaker.rb` imports questions offline through `lib/importer.rb`. The
+  importer uses the same `/addquestion` handler as the bot.
+- `lib/dblayer.rb` owns the SQLite connection and transactions.
+  `lib/dbcollections.rb` holds queries and writes. `lib/dbstructure.rb`
+  defines records with no database access.
+- `lib/schema.rb` defines the persisted schema. `lib/examstate.rb` and
+  `lib/userstate.rb` map stored integer codes to Ruby symbols.
+- `lib/logged_telegram_api.rb` logs outgoing messages with the destination chat
+  ID after Telegram accepts the send. `--verbose` adds incoming command logs
+  and diagnostics. Keep bot tokens out of logs.
+
+## Development and verification
+
+The Gemfile requires Ruby 3.2 or newer and pins Minitest to 6.1.0.
+GitHub Actions uses Ruby 3.3.
+
+```bash
+bundle install
+bundle exec rake test TESTOPTS="-v"
+bundle exec rake 'group[Smoke]'
+bundle exec rake lint
+```
+
+The full suite reads its file list from `Rakefile`. Add new test files to
+that list so CI runs them. `test/basic_smoke.rb` covers the exam from question
+import through grading. Tests use the fake Telegram API in `lib/pseudoapi.rb`
+or Minitest mocks, so they run without a bot token. Use an in-memory or
+temporary database for local verification. `test/example_exam.txt` is the
+sample input for import tests.
+
+## Storage conventions
+
+- Keep SQL in the collections and reports. Keep record construction and
+  read methods free of writes.
+- Distinguish the Telegram user ID (`users.userid`) from the SQLite user ID
+  (`users.id`). Use the SQLite ID for relationships between records.
+- Preserve existing row IDs when editing records referenced by assignments,
+  answers, or reviews. For schema changes, verify that a database created
+  by an earlier version still opens and retains its data.

@@ -2,22 +2,17 @@
 # frozen_string_literal: true
 
 #------------------------------------------------------------------------------
-#
-# Telegram bot for peering exam on programming
-# Licensed after GNU GPL v3
-#
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
 #------------------------------------------------------------------------------
-#
-# Main file, start execution here
-# example:
-# ./ponybot.rb -t 'your token' -d 'exam.db'
-#
+# Telegram bot entry point. Parses options and dispatches incoming messages.
 #------------------------------------------------------------------------------
 
 require 'bundler/setup'
 require 'optparse'
 require 'telegram/bot'
 require_relative 'lib/handlers'
+require_relative 'lib/logged_telegram_api'
 
 def parse_options
   options = {}
@@ -34,7 +29,7 @@ def parse_options
       options[:dbname] = v
     end
 
-    opts.on('-v', '--[no-]verbose', 'Run verbosely. No default value.') do |v|
+    opts.on('-v', '--[no-]verbose', 'Log incoming commands and diagnostics.') do |v|
       options[:verbose] = v
     end
 
@@ -44,7 +39,6 @@ def parse_options
     end
   end.parse!
 
-  p options if options[:verbose]
   raise 'You need to specify token' if options[:token].nil?
 
   options
@@ -53,21 +47,20 @@ end
 def main
   STDOUT.sync = true
   STDERR.sync = true
-  Logger.error "DEBUG: tty=#{STDOUT.tty?}, sync=#{STDOUT.sync}"
-
   options = parse_options
   Logger.set_verbose options[:verbose]
   Handler.new(options[:dbname]) do |handler|
     finish = false
     first = true
     Telegram::Bot::Client.run(options[:token]) do |bot|
+      api = LoggedTelegramApi.new(bot.api)
       loop do
         begin
           bot.listen do |event|
             next unless event.is_a?(Telegram::Bot::Types::Message)
 
             begin
-              finish = handler.process_message(bot.api, event)
+              finish = handler.process_message(api, event)
               break if finish && !first
             rescue Telegram::Bot::Exceptions::ResponseError => e
               if e.respond_to?(:error_code) && e.error_code == 403

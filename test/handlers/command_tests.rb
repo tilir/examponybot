@@ -1,14 +1,10 @@
 # frozen_string_literal: true
 
 #------------------------------------------------------------------------------
-#
-# Telegram bot for peering exam on programming
-# Licensed after GNU GPL v3
-#
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
 #------------------------------------------------------------------------------
-#
-# Tests for command handler
-#
+# Tests for Telegram command handling and registration.
 #------------------------------------------------------------------------------
 
 require 'minitest/autorun'
@@ -30,7 +26,7 @@ describe Handler::Command do
   end
 
   it 'registers the first user as privileged' do
-    assert_predicate dbl.users, :users_empty?
+    assert_predicate dbl.users, :empty?
     mock_api = Minitest::Mock.new
     cmd = Handler::Command.new(mock_api, tguser, dbl)
     mock_api.expect(:send_message, nil) do |h|
@@ -41,7 +37,7 @@ describe Handler::Command do
 
     cmd.register('Test Name')
 
-    dbuser = dbl.users.get_user_by_id(tguser.id)
+    dbuser = dbl.users.find_by_telegram_id(tguser.id)
 
     assert_equal :privileged, UserStates.to_sym(dbuser.privlevel)
     assert_equal 'Test Name', dbuser.username
@@ -67,7 +63,7 @@ describe Handler::Command do
     end
     Handler::Command.new(mock_api, tguser2, dbl).register('XXX')
 
-    dbuser = dbl.users.get_user_by_id(tguser2.id)
+    dbuser = dbl.users.find_by_telegram_id(tguser2.id)
 
     assert_equal :regular, UserStates.to_sym(dbuser.privlevel)
     mock_api.verify
@@ -83,7 +79,7 @@ describe Handler::Command do
     cmd = Handler::Command.new(mock_api, tguser, dbl)
     cmd.register
 
-    assert_equal 'testuser', dbl.users.get_user_by_id(tguser.id).username
+    assert_equal 'testuser', dbl.users.find_by_telegram_id(tguser.id).username
     mock_api.verify
   end
 
@@ -97,26 +93,26 @@ describe Handler::Command do
     cmd = Handler::Command.new(mock_api, tguser_no_username, dbl)
     cmd.register
 
-    assert_equal '123', dbl.users.get_user_by_id(tguser.id).username
+    assert_equal '123', dbl.users.find_by_telegram_id(tguser.id).username
     mock_api.verify
   end
 
-  it 'assigns questions if exam exists and user not in all_nonpriv' do
-    exam = Exam.new(dbl, 'exam')
-    exam.set_state(:answering)
-    user = dbl.users.add_user(123, 1, 'user')
+  it 'assigns questions when a student registers with a new name during the exam' do
+    exam = dbl.exams.create('exam')
+    dbl.exams.set_state(exam.id, :answering)
+    user = dbl.users.upsert(telegram_id: 123, level: :regular, name: 'user')
 
-    dbl.questions.add_question(1, 1, 'Q1')
-    dbl.questions.add_question(2, 1, 'Q2')
-    dbl.questions.add_question(1, 2, 'Q3')
-    dbl.questions.add_question(2, 2, 'Q4')
+    dbl.questions.upsert(number: 1, variant: 1, text: 'Q1')
+    dbl.questions.upsert(number: 2, variant: 1, text: 'Q2')
+    dbl.questions.upsert(number: 1, variant: 2, text: 'Q3')
+    dbl.questions.upsert(number: 2, variant: 2, text: 'Q4')
 
     assert_equal 2, dbl.questions.n_questions
     assert_equal 2, dbl.questions.n_variants
-    assert_predicate dbl.exams, :any?
-    assert(dbl.users.all_nonpriv.any? { |u| u.userid == user.userid })
+    refute_predicate dbl.exams, :empty?
+    assert(dbl.users.regular.any? { |u| u.userid == user.userid })
 
-    exam = Exam.new(dbl, 'exam')
+    exam = dbl.exams.find_by_name('exam')
 
     refute_equal exam.state, :stopped
 
@@ -133,5 +129,6 @@ describe Handler::Command do
 
     cmd = Handler::Command.new(mock_api, tguser, dbl)
     cmd.register
+    mock_api.verify
   end
 end

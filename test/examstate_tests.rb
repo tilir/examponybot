@@ -1,14 +1,10 @@
 # frozen_string_literal: true
 
 #------------------------------------------------------------------------------
-#
-# Telegram bot for peering exam on programming
-# Licensed after GNU GPL v3
-#
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
 #------------------------------------------------------------------------------
-#
-# Tests for exam states
-#
+# Tests for conversions between exam state codes and symbols.
 #------------------------------------------------------------------------------
 
 require_relative 'test_helper'

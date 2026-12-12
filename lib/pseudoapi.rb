@@ -1,15 +1,10 @@
 # frozen_string_literal: true
 
 #------------------------------------------------------------------------------
-#
-# Telegram bot for peering exam on programming
-# Licensed after GNU GPL v3
-#
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
 #------------------------------------------------------------------------------
-#
-# Pseudo telegram API for unit test purposes
-# It also is used for test importer so it lives here in lib
-#
+# Fake Telegram API and message objects for tests and offline imports.
 #------------------------------------------------------------------------------
 
 require_relative 'logger'

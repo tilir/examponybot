@@ -1,99 +1,52 @@
 # frozen_string_literal: true
 
 #------------------------------------------------------------------------------
-#
-# Telegram bot for peering exam on programming
-# Licensed after GNU GPL v3
-#
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
 #------------------------------------------------------------------------------
-#
-# Tests for exam database descr
-#
+# Tests for exam creation, state changes, and the single-exam constraint.
 #------------------------------------------------------------------------------
 
 require 'minitest/autorun'
-require 'minitest/spec'
-require 'minitest/mock'
-require 'dbstructure'
+require 'dblayer'
 
-describe Exam do
-  let(:db) { Minitest::Mock.new }
-  let(:exam_id) { 42 }
-  let(:exam_name) { 'exam' }
-  let(:initial_state) { ExamStates.to_i(:stopped) }
-
-  describe 'Exam initialization' do
-    it 'creates exam with correct attributes' do
-      # Setup mock expectations
-      db.expect(:nil?, false)
-      db.expect(:empty?, true)
-      db.expect(:exams, db)
-      db.expect(:exams, db)
-      db.expect(:exams, db)
-      db.expect(:find_by_name, nil, [exam_name])
-      db.expect(:add_exam,
-                DBExam.new(exam_id, initial_state, exam_name),
-                [exam_name])
-
-      # Exercise
-      exam = Exam.new(db, exam_name)
-
-      # Verify
-      assert_equal exam_id, exam.id
-      assert_equal exam_name, exam.name
-      assert_equal :stopped, exam.state
-      db.verify
-    end
+describe DBCollections::Exams do
+  before do
+    @db = DBLayer.new(':memory:')
   end
 
-  describe 'string representation' do
-    it 'returns formatted exam details' do
-      # Setup
-      db.expect(:nil?, false)
-      db.expect(:empty?, true)
-      db.expect(:exams, db)
-      db.expect(:exams, db)
-      db.expect(:exams, db)
-      db.expect(:find_by_name, nil, [exam_name])
-      db.expect(:add_exam,
-                DBExam.new(exam_id, initial_state, exam_name),
-                [exam_name])
-
-      exam = Exam.new(db, exam_name)
-      exam.instance_variable_set(:@id, exam_id)
-      exam.instance_variable_set(:@state, initial_state)
-
-      # Expected output
-      expected_output = <<~EXAM.chomp
-        Exam: 42
-        \tName: exam
-        \tState: stopped (0)
-      EXAM
-
-      # Verify
-      assert_equal expected_output, exam.to_s
-    end
+  after do
+    @db.close
   end
 
-  describe 'exam creation constraints' do
-    it 'prevents creating multiple exams' do
-      # First exam should succeed
-      db.expect(:exams, db)
-      db.expect(:exams, db)
-      db.expect(:exams, db)
-      db.expect(:nil?, false)
-      db.expect(:empty?, true)
-      db.expect(:find_by_name, nil, ['First Exam'])
-      db.expect(:add_exam, DBExam.new(1, 0, 'First Exam'), ['First Exam'])
+  it 'creates a stopped exam with a persistent identity' do
+    assert_empty @db.exams
+    assert_nil @db.exams.find_by_name('exam')
 
-      Exam.new(db, 'First Exam')
+    exam = @db.exams.create('exam')
 
-      # Second exam should fail
-      # db.expect(:exams, db)
-      # db.expect(:empty?, false)
-      # db.expect(:add_exam, nil, ["Second Exam"])
-      # assert_nil Exam.new(db, "Second Exam")
-      db.verify
-    end
+    assert_kind_of Integer, exam.id
+    assert_equal 'exam', exam.name
+    assert_equal :stopped, exam.state
+    assert_equal exam, @db.exams.find_by_name('exam')
+  end
+
+  it 'returns the saved state as a new record' do
+    exam = @db.exams.create('exam')
+    started = @db.exams.set_state(exam.id, :answering)
+
+    assert_equal exam.id, started.id
+    assert_equal :stopped, exam.state
+    assert_equal :answering, started.state
+    assert_equal started, @db.exams.find_by_name('exam')
+    assert_includes started.to_s, 'State: answering (1)'
+  end
+
+  it 'prevents creating a second exam in the same database' do
+    first = @db.exams.create('First Exam')
+
+    assert_nil @db.exams.create('Second Exam')
+    assert_nil @db.exams.find_by_name('Second Exam')
+    assert_equal first, @db.exams.find_by_name('First Exam')
   end
 end

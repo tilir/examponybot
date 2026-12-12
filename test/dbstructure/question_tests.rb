@@ -1,63 +1,49 @@
 # frozen_string_literal: true
 
 #------------------------------------------------------------------------------
-#
-# Telegram bot for peering exam on programming
-# Licensed after GNU GPL v3
-#
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
 #------------------------------------------------------------------------------
-#
-# Tests for question database descr
-#
+# Tests for question lookup, enumeration, and updates to assigned questions.
 #------------------------------------------------------------------------------
 
 require 'minitest/autorun'
-require 'minitest/spec'
-require 'minitest/mock'
-require 'dbstructure'
+require 'dblayer'
 
-describe Question do
-  let(:db) { Minitest::Mock.new }
-  let(:question_id) { 42 }
-  let(:question_number) { 1 }
-  let(:variant_number) { 2 }
-  let(:question_text) { 'What is Ruby?' }
-
-  describe 'creating new question' do
-    it 'persists question and initializes object' do
-      # Setup mock expectations
-      db.expect(:questions, db)
-      db.expect(:add_question,
-                DBQuestion.new(question_id, question_number, variant_number, question_text),
-                [question_number, variant_number, question_text])
-
-      # Exercise
-      question = Question.new(db, question_number, variant_number, question_text)
-
-      # Verify
-      assert_equal question_id, question.id
-      assert_equal question_number, question.number
-      assert_equal variant_number, question.variant
-      assert_equal question_text, question.text
-      db.verify
-    end
+describe DBCollections::Questions do
+  before do
+    @db = DBLayer.new(':memory:')
   end
 
-  describe 'loading existing question' do
-    it 'retrieves question from database' do
-      # Setup
-      db.expect(:questions, db)
-      db.expect(:get_question,
-                DBQuestion.new(question_id, question_number, variant_number, question_text),
-                [question_number, variant_number])
+  after do
+    @db.close
+  end
 
-      # Exercise
-      question = Question.new(db, question_number, variant_number)
+  it 'supports Enumerable and looks up a question by number and variant' do
+    question = @db.questions.upsert(number: 1, variant: 2, text: 'Question text')
 
-      # Verify
-      assert_equal question_id, question.id
-      assert_equal question_text, question.text
-      db.verify
-    end
+    assert_equal [question.id], @db.questions.each.map(&:id)
+    assert_equal(question, @db.questions.find { |item| item.variant == 2 })
+    assert_equal question, @db.questions.find_by_number_and_variant(1, 2)
+    assert_nil @db.questions.find_by_number_and_variant(1, 1)
+  end
+
+  it 'rejects incomplete questions before inserting a row' do
+    assert_raises(ArgumentError) { @db.questions.upsert(number: 1, variant: 1, text: nil) }
+    refute_predicate @db.questions, :any?
+  end
+
+  it 'updates an assigned question without replacing its database row' do
+    @db.execute('PRAGMA foreign_keys = ON')
+    user = @db.users.upsert(telegram_id: 42, level: :regular, name: 'Student')
+    exam = @db.exams.create('Exam')
+    question = @db.questions.upsert(number: 1, variant: 1, text: 'Original')
+    assignment = @db.user_questions.assign(exam_id: exam.id, user_id: user.id, question_id: question.id)
+
+    updated = @db.questions.upsert(number: 1, variant: 1, text: 'Updated')
+
+    assert_equal question.id, updated.id
+    assert_equal assignment, @db.user_questions.find_by_id(assignment.id)
+    assert_equal updated, @db.questions.find_for_user_question(assignment.id)
   end
 end

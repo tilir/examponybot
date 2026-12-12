@@ -1,5 +1,12 @@
 # frozen_string_literal: true
 
+#------------------------------------------------------------------------------
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
+#------------------------------------------------------------------------------
+# Tasks for running the test suite, test groups, and RuboCop.
+#------------------------------------------------------------------------------
+
 require 'find'
 require 'rake/testtask'
 require 'rubocop/rake_task'
@@ -15,7 +22,8 @@ test_files = [
   'test/dbstructure/question_tests.rb',
   'test/dbstructure/review_tests.rb',
   'test/dbstructure/user_tests.rb',
-  'test/handlers/command_tests.rb'
+  'test/handlers/command_tests.rb',
+  'test/logged_telegram_api_tests.rb'
 ]
 
 Rake::TestTask.new(:test) do |t|

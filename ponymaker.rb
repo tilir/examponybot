@@ -2,16 +2,10 @@
 # frozen_string_literal: true
 
 #------------------------------------------------------------------------------
-#
-# Exam maker for ponybot
-# Licensed after GNU GPL v3
-#
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
 #------------------------------------------------------------------------------
-#
-# Main file, start execution here
-# example:
-# ./ponymaker.rb -f 'your file' -o 'exam.db'
-#
+# Command-line importer for preparing a question database offline.
 #------------------------------------------------------------------------------
 
 require 'bundler/setup'

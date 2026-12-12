@@ -1,14 +1,10 @@
 # frozen_string_literal: true
 
 #------------------------------------------------------------------------------
-#
-# Telegram bot for peering exam on programming
-# Licensed after GNU GPL v3
-#
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
 #------------------------------------------------------------------------------
-#
-# Minspec test helper
-#
+# Shared Minitest setup and fake Telegram users for bot tests.
 #------------------------------------------------------------------------------
 
 require 'minitest/autorun'

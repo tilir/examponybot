@@ -1,5 +1,12 @@
 # frozen_string_literal: true
 
+#------------------------------------------------------------------------------
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
+#------------------------------------------------------------------------------
+# Ruby dependencies for the bot, tests, and linting.
+#------------------------------------------------------------------------------
+
 source 'https://rubygems.org'
 ruby '>= 3.2'
 gem 'json'

@@ -1,162 +1,82 @@
 # frozen_string_literal: true
 
 #------------------------------------------------------------------------------
-#
-# Telegram bot for peering exam on programming
-# Licensed after GNU GPL v3
-#
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
 #------------------------------------------------------------------------------
-#
-# Tests for answer database descr
-#
+# Tests for question assignments, answers, and transaction rollback.
 #------------------------------------------------------------------------------
 
 require 'minitest/autorun'
-require 'minitest/spec'
-require 'minitest/mock'
-require 'dbstructure'
+require 'dblayer'
 
-describe 'UserQuestion and Answer Integration' do
-  let(:db)          { Minitest::Mock.new }
-  let(:exam_id)     { 1 }
-  let(:user_id)     { 2 }
-  let(:question_id) { 3 }
-  let(:uq_id)       { 42 }
-  let(:answer_id)   { 99 }
-  let(:sample_text) { 'Sample answer text' }
-
-  describe UserQuestion do
-    it 'correctly registers user-question assignment' do
-      # Setup mock expectations
-      db.expect(:user_questions, db)
-      db.expect(:register,
-                DBUserQuestion.new(uq_id, exam_id, user_id, question_id),
-                [exam_id, user_id, question_id])
-
-      # Exercise
-      uq = UserQuestion.new(db, exam_id, user_id, question_id)
-
-      # Verify
-      assert_equal uq_id, uq.id
-      assert_equal exam_id, uq.exam_id
-      assert_equal user_id, uq.user_id
-      assert_equal question_id, uq.question_id
-      db.verify
-    end
-
-    it 'returns nil when no answer exists' do
-      # Setup
-      db.expect(:user_questions, db)
-      db.expect(:register, mock_user_question, [exam_id, user_id, question_id])
-      db.expect(:answers, db)
-      db.expect(:find_by_user_question, nil, [uq_id])
-
-      # Exercise/Verify
-      uq = UserQuestion.new(db, exam_id, user_id, question_id)
-
-      assert_nil uq.answer
-      db.verify
-    end
-
-    it 'returns Answer instance when answer exists' do
-      # Setup
-      db.expect(:user_questions, db)
-      db.expect(:register, mock_user_question, [exam_id, user_id, question_id])
-      db.expect(:answers, db)
-      db.expect(:find_by_user_question,
-                DBAnswer.new(answer_id, uq_id, sample_text),
-                [uq_id])
-      db.expect(:answers, db)
-      db.expect(:create_or_update,
-                DBAnswer.new(answer_id, uq_id, sample_text),
-                [uq_id, sample_text])
-
-      # Exercise
-      uq = UserQuestion.new(db, exam_id, user_id, question_id)
-      answer = uq.answer
-
-      # Verify
-      assert_instance_of Answer, answer
-      assert_equal answer_id, answer.id
-      assert_equal uq_id, answer.user_question_id
-      assert_equal sample_text, answer.text
-      db.verify
-    end
+describe 'Question assignments and answers' do
+  before do
+    @db = DBLayer.new(':memory:')
+    @exam = @db.exams.create('Exam')
+    @user = @db.users.upsert(telegram_id: 100, level: :regular, name: 'Student')
+    @question = @db.questions.upsert(number: 1, variant: 1, text: 'Question')
   end
 
-  describe Answer do
-    it 'creates new answer successfully' do
-      # Setup
-      db.expect(:answers, db)
-      db.expect(:create_or_update,
-                DBAnswer.new(answer_id, uq_id, sample_text),
-                [uq_id, sample_text])
+  after do
+    @db.close
+  end
 
-      # Exercise
-      answer = Answer.new(db, uq_id, sample_text)
+  def assign_question
+    @db.user_questions.assign(exam_id: @exam.id, user_id: @user.id, question_id: @question.id)
+  end
 
-      # Verify
-      assert_equal answer_id, answer.id
-      assert_equal uq_id, answer.user_question_id
-      assert_equal sample_text, answer.text
-      db.verify
-    end
+  it 'finds a question assignment without issuing a new assignment' do
+    assert_nil @db.user_questions.find_for_user(exam_id: @exam.id, user_id: @user.id, number: 1)
+    assignment = assign_question
 
-    it 'loads existing answer from database' do
-      # Setup
-      db.expect(:answers, db)
-      db.expect(:find_by_user_question,
-                DBAnswer.new(answer_id, uq_id, sample_text),
-                [uq_id])
+    assert_equal @exam.id, assignment.exam_id
+    assert_equal @user.id, assignment.user_id
+    assert_equal @question.id, assignment.question_id
+    assert_equal assignment, @db.user_questions.find_for_user(exam_id: @exam.id, user_id: @user.id, number: 1)
+    assert_equal assignment, assign_question
+    assert_equal [assignment], @db.user_questions.all
+  end
 
-      # Exercise
-      answer = Answer.new(db, uq_id)
+  it 'returns nil for an unanswered question' do
+    assignment = assign_question
 
-      # Verify
-      assert_equal answer_id, answer.id
-      assert_equal sample_text, answer.text
-      db.verify
-    end
+    assert_nil @db.answers.find_by_user_question(assignment.id)
+    assert_empty @db.answers.for_user(@user.id)
+  end
 
-    it "raises error when answer doesn't exist" do
-      # Setup
-      db.expect(:answers, db)
-      db.expect(:find_by_user_question, nil, [uq_id])
+  it 'finds existing answers without writing to the database' do
+    assignment = assign_question
+    answer = @db.answers.upsert(user_question_id: assignment.id, text: 'First answer')
+    @db.execute('PRAGMA query_only = ON')
 
-      # Exercise/Verify
-      assert_raises(StandardError, 'Answer not found') do
-        Answer.new(db, uq_id)
+    assert_equal assignment.id, answer.user_question_id
+    assert_equal 'First answer', answer.text
+    assert_equal answer, @db.answers.find_by_user_question(assignment.id)
+    assert_equal [answer], @db.answers.for_user(@user.id)
+    assert_equal [@user], @db.answers.users_with_answers
+  end
+
+  it 'updates an answer in place' do
+    assignment = assign_question
+    first = @db.answers.upsert(user_question_id: assignment.id, text: 'First')
+    updated = @db.answers.upsert(user_question_id: assignment.id, text: 'Updated')
+
+    assert_equal first.id, updated.id
+    assert_equal 'Updated', updated.text
+    assert_equal [updated], @db.answers.for_user(@user.id)
+  end
+
+  it 'rolls back assignments and answers together in an outer transaction' do
+    assert_raises(RuntimeError) do
+      @db.transaction(:immediate) do
+        assignment = assign_question
+        @db.answers.upsert(user_question_id: assignment.id, text: 'Rolled back')
+        raise 'Cancel exam changes'
       end
-      db.verify
     end
 
-    it 'retrieves all reviews for the answer' do
-      # Setup
-      mock_reviews = [
-        DBReview.new(1, 1, 5, 'Excellent'),
-        DBReview.new(2, 1, 3, 'Average')
-      ]
-      db.expect(:answers, db)
-      db.expect(:find_by_user_question,
-                DBAnswer.new(answer_id, uq_id, sample_text),
-                [uq_id])
-      db.expect(:reviews, db)
-      db.expect(:all_for_answer, mock_reviews, [uq_id])
-
-      # Exercise
-      answer = Answer.new(db, uq_id)
-      reviews = answer.reviews
-
-      # Verify
-      assert_equal 2, reviews.size
-      assert_equal 'Excellent', reviews.first.review
-      db.verify
-    end
-  end
-
-  private
-
-  def mock_user_question
-    DBUserQuestion.new(uq_id, exam_id, user_id, question_id)
+    assert_empty @db.user_questions.all
+    assert_empty @db.answers.for_user(@user.id)
   end
 end

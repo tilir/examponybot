@@ -1,14 +1,10 @@
 # frozen_string_literal: true
 
 #------------------------------------------------------------------------------
-#
-# Telegram bot for peering exam on programming
-# Licensed after GNU GPL v3
-#
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
 #------------------------------------------------------------------------------
-#
-# Simple logger
-#
+# Writes bot activity and errors to the console.
 #------------------------------------------------------------------------------
 
 class Logger
@@ -23,10 +19,14 @@ class Logger
   end
 
   def self.print(message)
-    STDOUT.puts(message) if @@verbose
+    info(message) if verbose?
+  end
+
+  def self.info(message)
+    $stdout.puts(message)
   end
 
   def self.error(message)
-    STDERR.puts(message)
+    $stderr.puts(message)
   end
 end

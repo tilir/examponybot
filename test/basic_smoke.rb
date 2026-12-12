@@ -1,14 +1,10 @@
 # frozen_string_literal: true
 
 #------------------------------------------------------------------------------
-#
-# Telegram bot for peering exam on programming
-# Licensed after GNU GPL v3
-#
+# ExamPonyBot
+# SPDX-License-Identifier: AGPL-3.0-only
 #------------------------------------------------------------------------------
-#
-# Basic smoke test using minispec helper for setup/teardown
-#
+# End-to-end tests for registration and the exam through grading.
 #------------------------------------------------------------------------------
 
 require 'handlers'
@@ -41,7 +37,7 @@ describe 'Privileged User Registration' do
 
     # Verify database state
     refute_empty @dbl.users, 'User should be added to database'
-    dbuser = @dbl.users.get_user_by_id(@prepod.id)
+    dbuser = @dbl.users.find_by_telegram_id(@prepod.id)
 
     assert dbuser
     assert_equal :privileged, UserStates.to_sym(dbuser.privlevel), 'User should have privileged status'
@@ -162,8 +158,8 @@ describe 'Smoke' do
 
     assert_includes @api.text!, 'registered as regular: student2'
 
-    assert_equal 2, @dbl.users.all_nonpriv.size
-    assert_equal 3, @dbl.users.all.size
+    assert_equal 2, @dbl.users.regular.size
+    assert_equal 3, @dbl.users.to_a.size
 
     # look up who are registered
     event = PseudoMessage.new(@prepod, @chat, '/users')
@@ -194,19 +190,18 @@ describe 'Smoke' do
     end
 
     # Ensure uqid's are correct
-    exam = Exam.new(@dbl, 'exam')
+    exam = @dbl.exams.find_by_name('exam')
 
     assert_equal :answering, exam.state
 
-    dbuser1 = @dbl.users.get_user_by_id(@student1.id)
-    user1 = User.from_db_user(@dbl, dbuser1)
-    uqst = user1.nth_question(exam.id, 1)
+    user1 = @dbl.users.find_by_telegram_id(@student1.id)
+    uqst = @dbl.user_questions.find_for_user(exam_id: exam.id, user_id: user1.id, number: 1)
 
     refute_nil uqst
-    uqst = user1.nth_question(exam.id, 2)
+    uqst = @dbl.user_questions.find_for_user(exam_id: exam.id, user_id: user1.id, number: 2)
 
     refute_nil uqst
-    uqst = user1.nth_question(exam.id, 3)
+    uqst = @dbl.user_questions.find_for_user(exam_id: exam.id, user_id: user1.id, number: 3)
 
     refute_nil uqst
 
@@ -252,9 +247,9 @@ describe 'Smoke' do
 
     assert_includes response, "#{@student1.id} : Answer recorded to"
 
-    dbuser1 = @dbl.users.get_user_by_id(@student1.id)
+    dbuser1 = @dbl.users.find_by_telegram_id(@student1.id)
 
-    refute_empty @dbl.answers.user_all_answers(dbuser1.id)
+    refute_empty @dbl.answers.for_user(dbuser1.id)
 
     # second student response
     event = PseudoMessage.new(@student2, @chat, '/answer 1 singleline from student2')
@@ -263,18 +258,18 @@ describe 'Smoke' do
 
     assert_includes response, "#{@student2.id} : Answer recorded to"
 
-    dbuser2 = @dbl.users.get_user_by_id(@student2.id)
+    dbuser2 = @dbl.users.find_by_telegram_id(@student2.id)
 
-    refute_empty @dbl.answers.user_all_answers(dbuser2.id)
+    refute_empty @dbl.answers.for_user(dbuser2.id)
 
     # third student response
     event = PseudoMessage.new(@student3, @chat, '/answer 1 singleline from student3')
     @handler.process_message(@api, event)
     response = @api.text!
 
-    dbuser3 = @dbl.users.get_user_by_id(@student3.id)
+    dbuser3 = @dbl.users.find_by_telegram_id(@student3.id)
 
-    refute_empty @dbl.answers.user_all_answers(dbuser3.id)
+    refute_empty @dbl.answers.for_user(dbuser3.id)
     assert_includes response, "#{@student3.id} : Answer recorded to"
 
     # student lookup for reponse
@@ -379,7 +374,7 @@ describe 'Smoke' do
 
     assert_includes response, "#{@student3.id} : Answer recorded to"
 
-    allanswered = @dbl.answers.all_answered_users
+    allanswered = @dbl.answers.users_with_answers
 
     assert_equal 3, allanswered.size
 
@@ -414,17 +409,17 @@ describe 'Smoke' do
     # no answers mean no review
     refute_includes response, "#{@student4.id} : You was assigned review"
 
-    s1assignments = @dbl.reviews.get_review_assignments(@student1.id)
+    s1assignments = @dbl.review_assignments.for_reviewer(user1.id)
 
-    refute(s1assignments.any? { |a| a[:author_telegram_id] == @student1.id })
+    refute(s1assignments.any? { |a| @dbl.user_questions.find_by_id(a.user_question_id).user_id == user1.id })
 
-    s2assignments = @dbl.reviews.get_review_assignments(@student2.id)
+    s2assignments = @dbl.review_assignments.for_reviewer(dbuser2.id)
 
-    refute(s2assignments.any? { |a| a[:author_telegram_id] == @student2.id })
+    refute(s2assignments.any? { |a| @dbl.user_questions.find_by_id(a.user_question_id).user_id == dbuser2.id })
 
-    s3assignments = @dbl.reviews.get_review_assignments(@student3.id)
+    s3assignments = @dbl.review_assignments.for_reviewer(dbuser3.id)
 
-    refute(s3assignments.any? { |a| a[:author_telegram_id] == @student3.id })
+    refute(s3assignments.any? { |a| @dbl.user_questions.find_by_id(a.user_question_id).user_id == dbuser3.id })
 
     total = s1assignments.size + s2assignments.size + s3assignments.size
 
@@ -435,7 +430,11 @@ describe 'Smoke' do
     # @dbl.dumpdb
 
     # student reviews proper assignment (urid correct)
-    review_id = s1assignments.dig(0, :assignment)&.id
+    review_id = s1assignments[0]&.id
+    event = PseudoMessage.new(@student1, @chat, "/lookup_review #{review_id}")
+    @handler.process_message(@api, event)
+    assert_includes @api.text!, "#{review_id} review not found"
+
     event = PseudoMessage.new(@student1, @chat, "/review #{review_id} 2 don't like it")
     @handler.process_message(@api, event)
     response = @api.text!
@@ -444,7 +443,7 @@ describe 'Smoke' do
     assert_includes response, 'recorded/updated'
     assert_includes response, "#{@student1.id} : You sent"
 
-    assert_equal 1, @dbl.reviews.tguser_reviews(@student1.id).size
+    assert_equal 1, @dbl.reviews.for_reviewer(user1.id).size
 
     # student reviews improper assignment (urid incorrect, 11000 is too large)
     event = PseudoMessage.new(@student1, @chat, "/review 11000 2 don't like it")
@@ -456,9 +455,9 @@ describe 'Smoke' do
     # all other proper ones
     ncorr = 1
     s1assignments.each_with_index do |assignment, _index|
-      review_id = assignment[:assignment].id
+      review_id = assignment.id
       # first check was manual
-      next if review_id == s1assignments.dig(0, :assignment)&.id
+      next if review_id == s1assignments[0]&.id
 
       event = PseudoMessage.new(@student1, @chat, "/review #{review_id} 2 don't like it")
       @handler.process_message(@api, event)
@@ -469,7 +468,7 @@ describe 'Smoke' do
     end
 
     # try to set -1
-    review_id = s1assignments.dig(0, :assignment)&.id
+    review_id = s1assignments[0]&.id
     event = PseudoMessage.new(@student1, @chat, "/review #{review_id} -1 don't like it")
     @handler.process_message(@api, event)
     response = @api.text!
@@ -477,7 +476,7 @@ describe 'Smoke' do
     assert_includes response, 'Grade shall be 1 .. 10'
 
     # try to set 100
-    review_id = s1assignments.dig(0, :assignment)&.id
+    review_id = s1assignments[0]&.id
     event = PseudoMessage.new(@student1, @chat, "/review #{review_id} 100 really like it")
     @handler.process_message(@api, event)
     response = @api.text!
@@ -499,7 +498,7 @@ describe 'Smoke' do
     assert_includes response, 'You need to specify review number, grade and review text'
 
     # lookup
-    review_id = s1assignments.dig(0, :assignment)&.id
+    review_id = s1assignments[0]&.id
     event = PseudoMessage.new(@student1, @chat, "/lookup_review #{review_id}")
     @handler.process_message(@api, event)
     response = @api.text!
@@ -516,7 +515,7 @@ describe 'Smoke' do
     # student 2
     ncorr = 0
     s2assignments.each_with_index do |assignment, _index|
-      review_id = assignment[:assignment].id
+      review_id = assignment.id
       event = PseudoMessage.new(@student2, @chat, "/review #{review_id} 10 like it")
       @handler.process_message(@api, event)
       response = @api.text!
@@ -530,7 +529,7 @@ describe 'Smoke' do
     s3assignments.each_with_index do |assignment, index|
       next if index.zero?
 
-      review_id = assignment[:assignment].id
+      review_id = assignment.id
       event = PseudoMessage.new(@student3, @chat, "/review #{review_id} 10 like it")
       @handler.process_message(@api, event)
       response = @api.text!

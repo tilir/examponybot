@@ -53,6 +53,12 @@ in the current directory.
 bundle exec ruby ponybot.rb --token YOUR_BOT_TOKEN --database exam.db
 ```
 
+The bot logs each outgoing Telegram message to the console as soon as Telegram
+accepts it. Each log line shows the destination chat ID and the message text,
+including registration confirmations, assigned questions, review assignments,
+and grades. Failed sends show the chat ID and error type on standard error.
+Use `--verbose` to also see incoming commands and diagnostics.
+
 Open a private chat with the bot using the instructor's Telegram account and
 send `/register First Last`. The first user to register in an empty database
 becomes the administrator. Send `/addexam` and add questions before inviting
