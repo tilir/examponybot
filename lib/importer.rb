@@ -8,17 +8,22 @@
 #------------------------------------------------------------------------------
 
 class QuestionImporter
-  def initialize(filename:, db:)
+  def initialize(filename:, db:, exam: 'exam', type: nil)
     @filename = filename
     @db = db
+    @exam = exam
+    @type = type
   end
 
   def import!
     groups = parse_file
     @db.transaction(:immediate) do
+      exam = @db.exams.find_by_name(@exam) || @db.exams.create(@exam, type: @type || ExamWorkflows::DEFAULT)
+      raise ArgumentError, "Exam #{exam.name} has type #{exam.type}" if @type && exam.type != @type
+
       count = groups.first.size
-      validate_destination(groups.size, count)
-      groups.each_with_index { |variants, question| import_variants(question + 1, variants) }
+      validate_destination(exam.id, groups.size, count)
+      groups.each_with_index { |variants, question| import_variants(exam.id, question + 1, variants) }
       groups.size * count
     end
   end
@@ -39,19 +44,19 @@ class QuestionImporter
     raise ArgumentError, 'Questions must have the same number of variants' unless questions.map(&:size).uniq.one?
   end
 
-  def validate_destination(question_count, variant_count)
-    raise ArgumentError, 'The question bank is frozen' if @db.questions.frozen_bank?
+  def validate_destination(exam_id, question_count, variant_count)
+    raise ArgumentError, 'The question bank is frozen' if @db.questions.frozen_bank?(exam_id)
 
-    return if @db.questions.all? do |question|
+    return if @db.questions.for_exam(exam_id).all? do |question|
       question.number.between?(1, question_count) && question.variant.between?(1, variant_count)
     end
 
     raise ArgumentError, 'The database contains questions outside the imported bank'
   end
 
-  def import_variants(number, variants)
+  def import_variants(exam_id, number, variants)
     variants.each_with_index do |text, variant|
-      @db.questions.upsert(number: number, variant: variant + 1, text: text)
+      @db.questions.upsert(exam_id: exam_id, number: number, variant: variant + 1, text: text)
     end
   end
 end

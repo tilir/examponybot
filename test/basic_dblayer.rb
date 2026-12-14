@@ -42,16 +42,18 @@ describe 'Database Layer' do
   end
 
   describe 'Question operations' do
+    before { @exam = @db.exams.create('Test Exam') }
+
     it 'adds and finds a question' do
-      q = @db.questions.upsert(number: 1, variant: 1, text: 'What is Ruby?')
-      found = @db.questions.find_by_number_and_variant(1, 1)
+      q = @db.questions.upsert(exam_id: @exam.id, number: 1, variant: 1, text: 'What is Ruby?')
+      found = @db.questions.find_by_number_and_variant(1, 1, exam_id: @exam.id)
 
       assert_equal q.text, found.text
     end
 
     it 'updates existing question' do
-      q1 = @db.questions.upsert(number: 1, variant: 1, text: 'Old text')
-      q2 = @db.questions.upsert(number: 1, variant: 1, text: 'New text')
+      q1 = @db.questions.upsert(exam_id: @exam.id, number: 1, variant: 1, text: 'Old text')
+      q2 = @db.questions.upsert(exam_id: @exam.id, number: 1, variant: 1, text: 'New text')
 
       assert_equal q1.id, q2.id
       assert_equal 'New text', q2.text
@@ -73,8 +75,8 @@ describe 'Database Layer' do
   describe 'UserQuestion operations' do
     before do
       @user = @db.users.upsert(telegram_id: 1, level: UserStates.to_i(:regular), name: 'Test User')
-      @question = @db.questions.upsert(number: 1, variant: 1, text: 'Q?')
       @exam = @db.exams.create('Test Exam')
+      @question = @db.questions.upsert(exam_id: @exam.id, number: 1, variant: 1, text: 'Q?')
     end
 
     it 'links user with question' do
@@ -94,9 +96,9 @@ describe 'Database Layer' do
   describe 'Answer operations' do
     before do
       user = @db.users.upsert(telegram_id: 1, level: 1, name: 'U')
-      question = @db.questions.upsert(number: 1, variant: 1, text: 'Q')
-      exam = @db.exams.create('E')
-      @uq = @db.user_questions.assign(exam_id: exam.id, user_id: user.id, question_id: question.id)
+      @exam = @db.exams.create('E')
+      question = @db.questions.upsert(exam_id: @exam.id, number: 1, variant: 1, text: 'Q')
+      @uq = @db.user_questions.assign(exam_id: @exam.id, user_id: user.id, question_id: question.id)
     end
 
     it 'records and finds answers' do
@@ -114,9 +116,9 @@ describe 'Database Layer' do
     before do
       user = @db.users.upsert(telegram_id: 1, level: 1, name: 'Student')
       reviewer = @db.users.upsert(telegram_id: 2, level: UserStates.to_i(:privileged), name: 'Teacher')
-      question = @db.questions.upsert(number: 1, variant: 1, text: 'Q')
-      exam = @db.exams.create('E')
-      @uq = @db.user_questions.assign(exam_id: exam.id, user_id: user.id, question_id: question.id)
+      @exam = @db.exams.create('E')
+      question = @db.questions.upsert(exam_id: @exam.id, number: 1, variant: 1, text: 'Q')
+      @uq = @db.user_questions.assign(exam_id: @exam.id, user_id: user.id, question_id: question.id)
       @assignment = @db.review_assignments.assign(reviewer_id: reviewer.id, user_question_id: @uq.id)
     end
 
@@ -133,7 +135,7 @@ describe 'Database Layer' do
     it 'counts reviews per reviewer' do
       @db.reviews.upsert(assignment_id: @assignment.id, grade: 4, text: 'Not bad')
 
-      assert_equal 1, @db.reviews.count_for_reviewer(@assignment.reviewer_id)
+      assert_equal 1, @db.reviews.count_for_reviewer(@assignment.reviewer_id, exam_id: @exam.id)
     end
   end
 end

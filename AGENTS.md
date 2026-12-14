@@ -1,8 +1,8 @@
 # Working on ExamPonyBot
 
-ExamPonyBot is a Ruby Telegram bot for peer-reviewed exams. Each SQLite
-database supports one exam. See [the README](readme.md) for setup and the
-instructor and student workflows.
+ExamPonyBot is a Ruby Telegram bot for exams with multiple independent exams
+per SQLite database. See [the README](readme.md) for setup and the instructor
+and student workflows.
 
 ## Code map
 
@@ -13,7 +13,9 @@ instructor and student workflows.
 - `lib/dblayer.rb` owns the SQLite connection and transactions.
   `lib/dbcollections.rb` holds queries and writes. `lib/dbstructure.rb`
   defines records with no database access.
-- `lib/schema.rb` defines the persisted schema. `lib/examstate.rb` and
+- `lib/exam_workflows.rb` defines exam types, their phase permissions, and
+  how they accept submissions, assign reviews, and calculate grades.
+- `lib/schema.rb` defines the persisted schema and migrates single-exam databases. `lib/examstate.rb` and
   `lib/userstate.rb` map stored integer codes to Ruby symbols.
 - `lib/logged_telegram_api.rb` logs outgoing messages with the destination chat
   ID after Telegram accepts the send. `--verbose` adds incoming command logs
@@ -42,7 +44,8 @@ sample input for import tests.
 
 ## Storage conventions
 
-- Keep SQL in the collections and reports. Keep record construction and
+- Scope question banks, memberships, answer and review queries, and deliveries
+  to the selected exam. Keep SQL in the collections and reports. Keep record construction and
   read methods free of writes.
 - Distinguish the Telegram user ID (`users.userid`) from the SQLite user ID
   (`users.id`). Use the SQLite ID for relationships between records.

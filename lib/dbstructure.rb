@@ -8,6 +8,7 @@
 #------------------------------------------------------------------------------
 
 require_relative 'examstate'
+require_relative 'exam_workflows'
 require_relative 'userstate'
 
 User = Data.define(:id, :userid, :username, :privlevel) do
@@ -40,15 +41,20 @@ Question = Data.define(:id, :number, :variant, :text) do
   end
 end
 
-Exam = Data.define(:id, :state_code, :name) do
+Exam = Data.define(:id, :state_code, :name, :type) do
   def state
     ExamStates.to_sym(state_code)
+  end
+
+  def workflow
+    ExamWorkflows.fetch(type)
   end
 
   def to_s
     <<~TEXT.chomp
       Exam: #{id}
       \tName: #{name}
+      \tType: #{type}
       \tState: #{state} (#{state_code})
     TEXT
   end

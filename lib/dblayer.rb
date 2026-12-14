@@ -58,7 +58,7 @@ class DBLayer
   end
 
   attr_reader :users, :questions, :exams, :user_questions, :answers, :review_assignments, :reviews, :reports,
-              :deliveries
+              :deliveries, :memberships
 
   def reload
     raise ArgumentError, 'Cannot reload an in-memory database' if in_memory_db?
@@ -75,8 +75,7 @@ class DBLayer
   def setup_database
     replacement = SQLite3::Database.new(@dbname)
     replacement.results_as_hash = false
-    replacement.execute('PRAGMA foreign_keys = ON')
-    replacement.transaction(:immediate) { create_schema(replacement) }
+    prepare_schema(replacement)
     @db = replacement
   rescue StandardError
     replacement&.close
@@ -116,6 +115,7 @@ class DBLayer
     @reviews = DBCollections::Reviews.new(self)
     @reports = DBCollections::ExamReports.new(self)
     @deliveries = DBCollections::Deliveries.new(self)
+    @memberships = DBCollections::ExamMemberships.new(self)
   end
 
   def safe_sql

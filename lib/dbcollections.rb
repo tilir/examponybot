@@ -116,47 +116,55 @@ module DBCollections
       rows.map { |row| Question.new(*row) }.uniq(&:number)
     end
 
-    def find_by_number_and_variant(number, variant)
+    def for_exam(exam_id)
+      @db.execute(<<~SQL, exam_id).map { |row| Question.new(*row) }
+        SELECT id, number, variant, question FROM questions WHERE exam = ? ORDER BY number, variant
+      SQL
+    end
+
+    def find_by_number_and_variant(number, variant, exam_id:)
       row = @db.get_first_row(
-        'SELECT id, number, variant, question FROM questions WHERE number = ? AND variant = ?',
-        number, variant
+        'SELECT id, number, variant, question FROM questions WHERE exam = ? AND number = ? AND variant = ?',
+        exam_id, number, variant
       )
       Question.new(*row) if row
     end
 
-    def upsert(number:, variant:, text:)
+    def upsert(exam_id:, number:, variant:, text:)
       raise ArgumentError, 'number, variant and text must be provided' if number.nil? || variant.nil? || text.nil?
 
       @db.transaction(:immediate) do
-        raise ArgumentError, 'The question bank is frozen' if frozen_bank?
+        raise ArgumentError, 'The question bank is frozen' if frozen_bank?(exam_id)
 
-        if find_by_number_and_variant(number, variant)
-          @db.execute('UPDATE questions SET question = ? WHERE number = ? AND variant = ?', text, number, variant)
+        existing = find_by_number_and_variant(number, variant, exam_id: exam_id)
+        if existing
+          @db.execute('UPDATE questions SET question = ? WHERE id = ?', text, existing.id)
         else
-          @db.execute('INSERT INTO questions (number, variant, question) VALUES (?, ?, ?)', number, variant, text)
+          @db.execute('INSERT INTO questions (exam, number, variant, question) VALUES (?, ?, ?, ?)',
+                      exam_id, number, variant, text)
         end
-        find_by_number_and_variant(number, variant)
+        find_by_number_and_variant(number, variant, exam_id: exam_id)
       end
     end
 
-    def frozen_bank?
-      @db.get_first_value('SELECT 1 FROM exam_question_banks LIMIT 1') == 1
+    def frozen_bank?(exam_id)
+      @db.get_first_value('SELECT 1 FROM exam_question_banks WHERE exam = ?', exam_id) == 1
     end
 
-    def valid_count
-      groups = group_by(&:number)
-      return unless groups.any? && groups.keys.sort == (1..groups.size).to_a
+    def valid_count(exam_id)
+      groups = for_exam(exam_id).group_by(&:number)
+      return unless groups.any? && groups.keys == (1..groups.size).to_a
 
       variants = (1..groups.fetch(1).size).to_a
-      groups.size if groups.values.all? { |questions| questions.map(&:variant).sort == variants }
+      groups.size if groups.values.all? { |questions| questions.map(&:variant) == variants }
     end
 
-    def n_questions
-      @db.get_first_value('SELECT MAX(number) FROM questions')
+    def n_questions(exam_id)
+      @db.get_first_value('SELECT MAX(number) FROM questions WHERE exam = ?', exam_id)
     end
 
-    def n_variants
-      @db.get_first_value('SELECT MAX(variant) FROM questions')
+    def n_variants(exam_id)
+      @db.get_first_value('SELECT MAX(variant) FROM questions WHERE exam = ?', exam_id)
     end
   end
 
@@ -169,18 +177,30 @@ module DBCollections
       @db.get_first_value('SELECT 1 FROM exams LIMIT 1').nil?
     end
 
-    def find_by_name(name)
-      row = @db.get_first_row('SELECT id, state, name FROM exams WHERE name = ?', name)
+    def all
+      @db.execute('SELECT id, state, name, type FROM exams ORDER BY id').map { |row| Exam.new(*row) }
+    end
+
+    def find_by_id(id)
+      row = @db.get_first_row('SELECT id, state, name, type FROM exams WHERE id = ?', id)
       Exam.new(*row) if row
     end
 
-    def create(name)
+    def find_by_name(name)
+      row = @db.get_first_row('SELECT id, state, name, type FROM exams WHERE name = ? COLLATE NOCASE', name)
+      Exam.new(*row) if row
+    end
+
+    def create(name, type: ExamWorkflows::DEFAULT)
       raise ArgumentError, 'Exam name must be provided' if name.nil? || name.empty?
 
+      ExamWorkflows.fetch(type)
       @db.transaction(:immediate) do
-        next unless empty?
+        next if find_by_name(name)
 
-        @db.execute('INSERT INTO exams (state, name) VALUES (?, ?)', ExamStates.to_i(:stopped), name)
+        @db.execute(<<~SQL, ExamStates.to_i(:stopped), name, type.to_s)
+          INSERT INTO exams (state, name, type) VALUES (?, ?, ?)
+        SQL
         find_by_name(name)
       end
     end
@@ -188,8 +208,7 @@ module DBCollections
     def set_state(id, state)
       @db.transaction(:immediate) do
         @db.execute('UPDATE exams SET state = ? WHERE id = ?', ExamStates.to_i(state), id)
-        row = @db.get_first_row('SELECT id, state, name FROM exams WHERE id = ?', id)
-        Exam.new(*row) if row
+        find_by_id(id)
       end
     end
 
@@ -210,6 +229,33 @@ module DBCollections
     end
   end
 
+  class ExamMemberships
+    def initialize(db)
+      @db = db
+    end
+
+    def join(exam_id, user_id)
+      @db.execute('INSERT OR IGNORE INTO exam_memberships (exam, user) VALUES (?, ?)', exam_id, user_id)
+    end
+
+    def member?(exam_id, user_id)
+      @db.get_first_value('SELECT 1 FROM exam_memberships WHERE exam = ? AND user = ?', exam_id, user_id) == 1
+    end
+
+    def exams_for(user_id)
+      @db.execute('SELECT exam FROM exam_memberships WHERE user = ?', user_id).flatten
+    end
+
+    def students(exam_id)
+      @db.execute(<<~SQL, exam_id, UserStates.to_i(:regular)).map { |row| User.new(*row) }
+        SELECT u.id, u.userid, u.username, u.privlevel FROM exam_memberships m
+        JOIN users u ON u.id = m.user
+        WHERE m.exam = ? AND u.privlevel = ?
+        ORDER BY u.id
+      SQL
+    end
+  end
+
   class UserQuestions
     def initialize(db)
       @db = db
@@ -226,7 +272,7 @@ module DBCollections
 
     def assign(exam_id:, user_id:, question_id:)
       @db.transaction(:immediate) do
-        number = @db.get_first_value('SELECT number FROM questions WHERE id = ?', question_id)
+        number = @db.get_first_value('SELECT number FROM questions WHERE id = ? AND exam = ?', question_id, exam_id)
         raise ArgumentError, "Unknown question ID #{question_id.inspect}" unless number
 
         existing = find_for_user(exam_id: exam_id, user_id: user_id, number: number)
@@ -276,20 +322,21 @@ module DBCollections
       end
     end
 
-    def for_user(user_id)
-      @db.execute(<<~SQL, user_id).map { |row| Answer.new(*row) }
+    def for_user(user_id, exam_id:)
+      @db.execute(<<~SQL, user_id, exam_id).map { |row| Answer.new(*row) }
         SELECT a.id, a.uqid, a.answer FROM answers a
         JOIN userquestions uq ON uq.id = a.uqid
-        WHERE uq.user = ?
+        WHERE uq.user = ? AND uq.exam = ?
       SQL
     end
 
-    def users_with_answers
-      @db.execute(<<~SQL, UserStates.to_i(:regular)).map { |row| User.new(*row) }
+    def users_with_answers(exam_id:)
+      @db.execute(<<~SQL, UserStates.to_i(:regular), exam_id).map { |row| User.new(*row) }
         SELECT DISTINCT u.id, u.userid, u.username, u.privlevel FROM users u
         JOIN userquestions uq ON u.id = uq.user
         JOIN answers a ON uq.id = a.uqid
-        WHERE u.privlevel = ?
+        JOIN exam_memberships m ON m.exam = uq.exam AND m.user = u.id
+        WHERE u.privlevel = ? AND uq.exam = ?
         ORDER BY u.id
       SQL
     end
@@ -333,16 +380,19 @@ module DBCollections
       SQL
     end
 
-    def for_reviewer(reviewer_id)
-      @db.execute('SELECT id, reviewer, uqid FROM userreviews WHERE reviewer = ?', reviewer_id)
-         .map { |row| ReviewAssignment.new(*row) }
+    def for_reviewer(reviewer_id, exam_id:)
+      @db.execute(<<~SQL, reviewer_id, exam_id).map { |row| ReviewAssignment.new(*row) }
+        SELECT ur.id, ur.reviewer, ur.uqid FROM userreviews ur
+        JOIN userquestions uq ON uq.id = ur.uqid
+        WHERE ur.reviewer = ? AND uq.exam = ? AND ur.reviewer <> uq.user
+      SQL
     end
 
-    def count_for_reviewer(reviewer_id)
-      @db.get_first_value(<<~SQL, reviewer_id)
+    def count_for_reviewer(reviewer_id, exam_id:)
+      @db.get_first_value(<<~SQL, reviewer_id, exam_id)
         SELECT COUNT(*) FROM userreviews ur
         JOIN userquestions uq ON uq.id = ur.uqid
-        WHERE ur.reviewer = ? AND ur.reviewer <> uq.user
+        WHERE ur.reviewer = ? AND uq.exam = ? AND ur.reviewer <> uq.user
       SQL
     end
   end
@@ -379,20 +429,21 @@ module DBCollections
       SQL
     end
 
-    def for_reviewer(reviewer_id)
-      @db.execute(<<~SQL, reviewer_id).map { |row| Review.new(*row) }
+    def for_reviewer(reviewer_id, exam_id:)
+      @db.execute(<<~SQL, reviewer_id, exam_id).map { |row| Review.new(*row) }
         SELECT r.id, r.revid, r.grade, r.review FROM reviews r
         JOIN userreviews ur ON r.revid = ur.id
-        WHERE ur.reviewer = ?
+        JOIN userquestions uq ON uq.id = ur.uqid
+        WHERE ur.reviewer = ? AND uq.exam = ?
       SQL
     end
 
-    def count_for_reviewer(reviewer_id)
-      @db.get_first_value(<<~SQL, reviewer_id)
+    def count_for_reviewer(reviewer_id, exam_id:)
+      @db.get_first_value(<<~SQL, reviewer_id, exam_id)
         SELECT COUNT(r.id) FROM reviews r
         JOIN userreviews ur ON r.revid = ur.id
         JOIN userquestions uq ON uq.id = ur.uqid
-        WHERE ur.reviewer = ? AND ur.reviewer <> uq.user
+        WHERE ur.reviewer = ? AND uq.exam = ? AND ur.reviewer <> uq.user
       SQL
     end
   end
@@ -427,9 +478,8 @@ module DBCollections
                           exam_id, ExamStates.to_i(stage)) == 1
     end
 
-    def wait_until(exam_id, stage)
-      @db.get_first_value('SELECT MAX(retry_after) FROM deliveries WHERE exam = ? AND stage = ? AND sent = 0',
-                          exam_id, ExamStates.to_i(stage)).to_i
+    def wait_until
+      @db.get_first_value('SELECT MAX(retry_after) FROM deliveries WHERE sent = 0').to_i
     end
 
     def sent(id)
@@ -451,16 +501,17 @@ module DBCollections
     end
 
     ANSWER_STATS = <<~SQL
-      SELECT u.userid, u.username, COUNT(a.id), GROUP_CONCAT(DISTINCT uq.question)
+      SELECT u.userid, u.username, COUNT(a.id), GROUP_CONCAT(DISTINCT q.number)
       FROM users u
       JOIN userquestions uq ON u.id = uq.user
       JOIN answers a ON uq.id = a.uqid
-      WHERE u.privlevel = ?
+      JOIN questions q ON q.id = uq.question
+      WHERE u.privlevel = ? AND uq.exam = ?
       GROUP BY u.id
     SQL
 
-    def answer_stats
-      @db.execute(ANSWER_STATS, UserStates.to_i(:regular)).map do |telegram_id, username, total, question_ids|
+    def answer_stats(exam_id)
+      @db.execute(ANSWER_STATS, UserStates.to_i(:regular), exam_id).map do |telegram_id, username, total, question_ids|
         { telegram_id: telegram_id, username: username, total_answers: total,
           answered_questions: question_ids&.split(',')&.map(&:to_i) || [] }
       end
@@ -471,12 +522,13 @@ module DBCollections
       FROM users u
       JOIN userreviews ur ON u.id = ur.reviewer
       JOIN reviews r ON ur.id = r.revid
-      WHERE u.privlevel = ?
+      JOIN userquestions uq ON uq.id = ur.uqid
+      WHERE u.privlevel = ? AND uq.exam = ?
       GROUP BY u.id
     SQL
 
-    def review_stats
-      @db.execute(REVIEW_STATS, UserStates.to_i(:regular)).map do |telegram_id, username, total, answer_ids|
+    def review_stats(exam_id)
+      @db.execute(REVIEW_STATS, UserStates.to_i(:regular), exam_id).map do |telegram_id, username, total, answer_ids|
         { telegram_id: telegram_id, username: username, total_reviews: total,
           reviewed_answers: answer_ids&.split(',')&.map(&:to_i) || [] }
       end
@@ -490,11 +542,11 @@ module DBCollections
       JOIN userquestions uq ON ur.uqid = uq.id
       JOIN users target ON uq.user = target.id
       JOIN questions q ON uq.question = q.id
-      WHERE target.userid = ?
+      WHERE target.userid = ? AND uq.exam = ?
     SQL
 
-    def reviews_received(telegram_id)
-      @db.execute(RECEIVED_REVIEWS, telegram_id).map do |id, grade, text, reviewer_name, question|
+    def reviews_received(telegram_id, exam_id:)
+      @db.execute(RECEIVED_REVIEWS, telegram_id, exam_id).map do |id, grade, text, reviewer_name, question|
         { id: id, grade: grade, text: text, reviewer_name: reviewer_name, question: question }
       end
     end

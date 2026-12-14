@@ -42,11 +42,15 @@ describe DBCollections::Exams do
     assert_includes started.to_s, 'State: answering (1)'
   end
 
-  it 'prevents creating a second exam in the same database' do
-    first = @db.exams.create('First Exam')
+  it 'creates multiple exams and rejects duplicate codes and unsupported types' do
+    first = @db.exams.create('first')
+    second = @db.exams.create('second', type: 'peer_review')
 
-    assert_nil @db.exams.create('Second Exam')
-    assert_nil @db.exams.find_by_name('Second Exam')
-    assert_equal first, @db.exams.find_by_name('First Exam')
+    assert_equal 'peer_review', first.type
+    assert_equal 'peer_review', second.type
+    assert_nil @db.exams.create('FIRST')
+    assert_equal [first, second], @db.exams.all
+    assert_equal second, @db.exams.find_by_name('SECOND')
+    assert_raises(ArgumentError) { @db.exams.create('third', type: 'unknown') }
   end
 end

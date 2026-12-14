@@ -76,14 +76,16 @@ describe 'Smoke' do
     assert_includes @api.text!, 'Exam added'
     refute_empty @dbl.exams, 'Exam should be created in database'
 
+    exam = @dbl.exams.find_by_name('exam')
+
     # import exam
     exam_path = File.expand_path('example_exam.txt', __dir__)
     importer = QuestionImporter.new(filename: exam_path, db: @dbl)
     importer.import!
 
     # Verify imported questions
-    assert_equal 3, @dbl.questions.n_questions, 'Should import all 3 questions'
-    assert_equal 3, @dbl.questions.n_variants, 'Should support 3 variants'
+    assert_equal 3, @dbl.questions.n_questions(exam.id), 'Should import all 3 questions'
+    assert_equal 3, @dbl.questions.n_variants(exam.id), 'Should support 3 variants'
 
     # Try stop exam which is already stopped
     event = PseudoMessage.new(@prepod, @chat, '/stopexam')
@@ -243,7 +245,7 @@ describe 'Smoke' do
 
     dbuser1 = @dbl.users.find_by_telegram_id(@student1.id)
 
-    refute_empty @dbl.answers.for_user(dbuser1.id)
+    refute_empty @dbl.answers.for_user(dbuser1.id, exam_id: exam.id)
 
     # second student response
     event = PseudoMessage.new(@student2, @chat, '/answer 1 singleline from student2')
@@ -254,7 +256,7 @@ describe 'Smoke' do
 
     dbuser2 = @dbl.users.find_by_telegram_id(@student2.id)
 
-    refute_empty @dbl.answers.for_user(dbuser2.id)
+    refute_empty @dbl.answers.for_user(dbuser2.id, exam_id: exam.id)
 
     # third student response
     event = PseudoMessage.new(@student3, @chat, '/answer 1 singleline from student3')
@@ -263,7 +265,7 @@ describe 'Smoke' do
 
     dbuser3 = @dbl.users.find_by_telegram_id(@student3.id)
 
-    refute_empty @dbl.answers.for_user(dbuser3.id)
+    refute_empty @dbl.answers.for_user(dbuser3.id, exam_id: exam.id)
     assert_includes response, "#{@student3.id} : Answer recorded to"
 
     # student lookup for reponse
@@ -368,7 +370,7 @@ describe 'Smoke' do
 
     assert_includes response, "#{@student3.id} : Answer recorded to"
 
-    allanswered = @dbl.answers.users_with_answers
+    allanswered = @dbl.answers.users_with_answers(exam_id: exam.id)
 
     assert_equal 3, allanswered.size
 
@@ -403,22 +405,22 @@ describe 'Smoke' do
     # no answers mean no review
     refute_includes response, "#{@student4.id} : You was assigned review"
 
-    s1assignments = @dbl.review_assignments.for_reviewer(user1.id)
+    s1assignments = @dbl.review_assignments.for_reviewer(user1.id, exam_id: exam.id)
 
     refute(s1assignments.any? { |a| @dbl.user_questions.find_by_id(a.user_question_id).user_id == user1.id })
 
-    s2assignments = @dbl.review_assignments.for_reviewer(dbuser2.id)
+    s2assignments = @dbl.review_assignments.for_reviewer(dbuser2.id, exam_id: exam.id)
 
     refute(s2assignments.any? { |a| @dbl.user_questions.find_by_id(a.user_question_id).user_id == dbuser2.id })
 
-    s3assignments = @dbl.review_assignments.for_reviewer(dbuser3.id)
+    s3assignments = @dbl.review_assignments.for_reviewer(dbuser3.id, exam_id: exam.id)
 
     refute(s3assignments.any? { |a| @dbl.user_questions.find_by_id(a.user_question_id).user_id == dbuser3.id })
 
     total = s1assignments.size + s2assignments.size + s3assignments.size
 
     # every answer gone to N_REVIEWERS
-    assert_equal total, @dbl.answers.all.size * N_REVIEWERS
+    assert_equal total, @dbl.answers.all.size * ExamWorkflows::PeerReview::REVIEWERS
 
     # puts "After review assignment #{total}"
     # @dbl.dumpdb
@@ -437,7 +439,7 @@ describe 'Smoke' do
     assert_includes response, 'recorded/updated'
     assert_includes response, "#{@student1.id} : You sent"
 
-    assert_equal 1, @dbl.reviews.for_reviewer(user1.id).size
+    assert_equal 1, @dbl.reviews.for_reviewer(user1.id, exam_id: exam.id).size
 
     # student reviews improper assignment (urid incorrect, 11000 is too large)
     event = PseudoMessage.new(@student1, @chat, "/review 11000 2 don't like it")

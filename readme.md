@@ -1,10 +1,11 @@
 # ExamPonyBot
 
-ExamPonyBot is a Telegram bot for running programming exams with peer review.
-It assigns each student a random variant of each question, collects answers,
-assigns them for review, and sends students feedback and preliminary grades.
-Users, questions, answers, and reviews are stored in SQLite. Each database
-supports one exam.
+ExamPonyBot runs programming exams in Telegram. A bot can run several exams
+at once, and a student can enroll in more than one. Each exam has its own
+question bank, registration window, assignments, grades, and delivery queue.
+
+The current exam type is `peer_review`. It accepts answers, assigns peer
+reviews, and calculates preliminary grades in three separate phases.
 
 ## Installation and setup
 
@@ -64,25 +65,25 @@ Use `--verbose` to also see incoming commands and diagnostics.
 Open a private chat with the bot using the instructor's Telegram account and
 send `/register First Last`. Only the configured ID can register the first
 instructor. A database with an existing instructor can be reopened without
-`--admin-id`. Send `/addexam` and add questions before inviting students.
+`--admin-id`. Create an exam and add its questions before inviting students.
 
-## Preparing questions
+## Create an exam and add questions
 
-Add questions in the chat with `/addquestion question_number variant_number text`.
-Number questions and variants consecutively, starting at 1. Each question
-must have the same number of variants. Reusing the same question and variant
-numbers replaces the question text before the exam starts. The first successful
-`/startexam` validates and freezes the bank for the lifetime of the exam.
+Give each exam a short code. Use it in instructor and student commands
+to identify the exam.
 
 ```text
-/addquestion 1 1 Explain how binary search works.
-/addquestion 1 2 Explain how linear search works.
-/addquestion 2 1 What is the time complexity of inserting at the start of an array?
-/addquestion 2 2 What is the time complexity of inserting at the start of a linked list?
+/addexam cpp-winter peer_review
+/addquestion cpp-winter 1 1 Explain how binary search works.
+/addquestion cpp-winter 1 2 Explain how linear search works.
+/addquestion cpp-winter 2 1 What is the time complexity of inserting at the start of an array?
+/addquestion cpp-winter 2 2 What is the time complexity of inserting at the start of a linked list?
 ```
 
-The `/questions` command lists the questions and warns if the number of
-entries differs from the expected count.
+`peer_review` is the default type. Number questions and variants consecutively,
+starting at 1. Each question must have the same number of variants. Reusing the
+same question and variant numbers updates that exam's text before it starts.
+The first successful `/startexam cpp-winter` validates and freezes its bank.
 
 ### Import questions from a file
 
@@ -92,82 +93,80 @@ with a line containing `===` and separate its variants with lines containing
 file](test/example_exam.txt).
 
 ```bash
-bundle exec ruby ponymaker.rb --file test/example_exam.txt --output exam.db
+bundle exec ruby ponymaker.rb --file test/example_exam.txt --output exam.db --exam cpp-winter --type peer_review
 ```
 
-The importer validates and writes the bank in one transaction. It reports the
-number of variants written and preserves existing users and question IDs.
-After importing into a new database, start the bot with `--admin-id`, register
-the instructor, and send `/addexam`.
+The importer creates the named exam if needed. It validates and writes the
+bank in one transaction and preserves existing users and question IDs.
 
-## Running an exam
+## Run a peer-reviewed exam
 
-1. **Register students.** After the instructor sends `/addexam`, any Telegram
-   account can send `/register First Last` in a private chat with the bot.
-   Students who register during the answer phase receive their questions.
-   The first successful `/startreview` closes registration for that exam.
-2. **Collect answers.** The instructor sends `/startexam`. The bot sends
-   questions to registered students. A student can submit an answer with
-   `/answer 1 Answer text`, for example. Submitting again replaces the
-   previous answer to that question.
-3. **Assign peer reviews.** The instructor sends `/startreview` to close
-   answer submissions and send out review assignments. Students who
-   submitted at least one answer are eligible to review. At least three
-   students must submit answers for each answer to go to two distinct peers.
-   A student can submit a review with `/review 7 8 Explanation of the grade`.
-   Here, `7` is the assignment ID from the bot's message and `8` is an
-   integer grade from 1 to 10.
-4. **Send grades.** The instructor sends `/setgrades` to close review
-   submissions. Students who submitted all their assigned reviews receive
-   feedback on their answers and a preliminary grade. The bot averages and
-   rounds the review scores for each answer, divides the sum by the total
-   number of exam questions, and rounds the result. Unanswered questions
-   and answers with no reviews contribute zero points.
-5. **Stop the exam.** The instructor sends `/stopexam` to stop the exam.
-   Use a new database file for the next exam.
+1. **Register.** Use `/exams` to see exam codes, types, phases, and registrations.
+   Send `/join cpp-winter` to register. Any Telegram account can join while that
+   exam is accepting registrations. Joining one exam leaves enrollment in other
+   exams independent. Use `/register First Last` to update your display name.
+2. **Submit.** The instructor sends `/startexam cpp-winter`. The bot sends
+   question variants to the students enrolled in that exam. A student submits
+   an answer with `/answer cpp-winter 1 Answer text`. Submitting again replaces
+   their answer to that question. Students can still join during this phase.
+3. **Review.** The instructor sends `/startreview cpp-winter`. This closes
+   registration and submissions for that exam. At least three students must
+   have submitted answers so each can be assigned two distinct peers. A
+   student submits a review with `/review 7 8 Explanation of the grade`.
+   Assignment ID `7` already identifies the exam. Grades range from 1 to 10.
+4. **Grade.** The instructor sends `/setgrades cpp-winter`. Students who
+   submitted all their assigned reviews receive feedback and a preliminary
+   grade. The bot averages and rounds the review scores for each answer,
+   divides their sum by the number of questions, and rounds the result.
+   Unanswered questions and answers with no reviews contribute zero points.
+5. **Stop.** The instructor sends `/stopexam cpp-winter`. To run another exam,
+   create it under another code in the same database.
 
 The bot saves assignments and queues messages in SQLite before sending them.
-If delivery fails, `/retrydeliveries` resumes the current stage's pending
-messages, including after a restart. Telegram rate limits may delay a retry.
-If the bot stops after Telegram accepts a message but before SQLite records
-the acknowledgement, retrying may deliver that message again.
-`/startreview` and `/setgrades` pause when the current stage has pending
-messages. The instructor can explicitly advance with `/startreview force`
-or `/setgrades force`.
-For an exam left in review by an older version, `/startreview` can rebuild
-the delivery queue and retain valid review assignments.
+`/retrydeliveries cpp-winter` resumes pending messages for that exam's current
+stage. If the bot stops after Telegram accepts a message but before SQLite
+records the acknowledgement, retrying may deliver it again. The instructor can
+explicitly advance past pending deliveries with `/startreview cpp-winter force`
+or `/setgrades cpp-winter force`.
 
-### Commands for students
-
-| Command | What it shows |
-| --- | --- |
-| `/help` | Help for your current role |
-| `/lookup_question 1` | Your assigned variant of question 1 |
-| `/lookup_answer 1` | Your saved answer to question 1 while the bot is accepting answers |
-| `/lookup_review 7` | Your submitted review for assignment 7 during the review phase |
-
-### Additional commands for instructors
+### Additional commands
 
 | Command | What it does |
 | --- | --- |
-| `/users` | Lists users and their Telegram IDs |
-| `/resendquestions ID` or `/resendquestions First Last` | Resends a student's assigned question variants |
-| `/retrydeliveries` | Retries pending messages for the current stage |
-| `/answerstat`, `/reviewstat` | Shows answer and review statistics |
-| `/answersof ID` | Shows a student's answers |
-| `/reviewsof ID` | Shows the reviews a student wrote |
-| `/reviewsfor ID` | Shows the reviews a student received |
-| `/dumpdb` | Sends a text dump of the database |
+| `/lookup_question cpp-winter 1` | Shows your assigned variant of question 1 |
+| `/lookup_answer cpp-winter 1` | Shows your saved answer while the exam accepts submissions |
+| `/lookup_review 7` | Shows your submitted review for assignment 7 |
+
+The following commands require instructor privileges.
+
+| Command | What it does |
+| --- | --- |
+| `/users` | Lists registered accounts and their Telegram IDs |
+| `/questions cpp-winter` | Lists the exam's questions and variants |
+| `/resendquestions cpp-winter ID` | Resends a student's assigned variants. An exact registered name also works |
+| `/answerstat cpp-winter`, `/reviewstat cpp-winter` | Show statistics for the exam |
+| `/answersof cpp-winter ID` | Shows a student's answers for the exam |
+| `/reviewsof cpp-winter ID` | Shows the reviews a student wrote for the exam |
+| `/reviewsfor cpp-winter ID` | Shows the reviews a student received for the exam |
+| `/dumpdb` | Sends a text dump of the entire database |
 | `/reload` | Reopens the database file |
 | `/exit` | Stops the bot process |
 
-For commands that take an `ID`, use the numeric Telegram ID listed by `/users`.
-When resending questions by name, enter the student's exact registered name.
-Use the Telegram ID when several students share a name. The command keeps the
-existing assignments and reports how many messages Telegram accepted.
-Changing a registered name preserves the student's assigned variants. If an
-older version assigned several variants of one question, the first assignment
-is used for lookup, answer submission, and resending.
+Use the numeric Telegram ID from `/users` if several students in an exam
+share a display name. Changing names preserves existing memberships and
+assigned variants.
+
+### Upgrade a single-exam database
+
+The bot migrates a single-exam database when it opens it. It keeps existing
+exam, question, assignment, answer, and review IDs. Already registered students
+are enrolled in the migrated exam, which becomes type `peer_review`. An
+imported bank without an exam becomes a draft with code `exam`.
+
+When the database contains only one exam, the exam code can be omitted from
+commands such as `/startexam` and `/answer 1 ...`. In that setup, legacy
+`/register [name]` also enrolls students. With multiple exams, use `/join`
+and include the exam code in commands that act on an exam.
 
 ## Tests
 

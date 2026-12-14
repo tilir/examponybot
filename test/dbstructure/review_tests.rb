@@ -13,11 +13,11 @@ require 'dblayer'
 describe 'Review assignments and submissions' do
   before do
     @db = DBLayer.new(':memory:')
-    exam = @db.exams.create('Exam')
-    question = @db.questions.upsert(number: 1, variant: 1, text: 'Question')
+    @exam = @db.exams.create('Exam')
+    question = @db.questions.upsert(exam_id: @exam.id, number: 1, variant: 1, text: 'Question')
     author = @db.users.upsert(telegram_id: 100, level: :regular, name: 'Author')
     @reviewer = @db.users.upsert(telegram_id: 200, level: :regular, name: 'Reviewer')
-    @question_assignment = @db.user_questions.assign(exam_id: exam.id, user_id: author.id, question_id: question.id)
+    @question_assignment = @db.user_questions.assign(exam_id: @exam.id, user_id: author.id, question_id: question.id)
     @assignment = @db.review_assignments.assign(reviewer_id: @reviewer.id, user_question_id: @question_assignment.id)
   end
 
@@ -33,8 +33,8 @@ describe 'Review assignments and submissions' do
     assert_equal @assignment, assigned_again
     assert_equal @assignment, @db.review_assignments.find_for_reviewer(@assignment.id, reviewer_id: @reviewer.id)
     assert_nil @db.review_assignments.find_for_reviewer(@assignment.id, reviewer_id: @question_assignment.user_id)
-    assert_equal 1, @db.review_assignments.count_for_reviewer(@reviewer.id)
-    assert_equal 0, @db.reviews.count_for_reviewer(@reviewer.id)
+    assert_equal 1, @db.review_assignments.count_for_reviewer(@reviewer.id, exam_id: @exam.id)
+    assert_equal 0, @db.reviews.count_for_reviewer(@reviewer.id, exam_id: @exam.id)
     assert_nil @db.reviews.find_by_assignment(@assignment.id)
   end
 
@@ -45,7 +45,7 @@ describe 'Review assignments and submissions' do
     assert_equal 9, review.grade
     assert_equal 'Good work', review.text
     assert_equal review, @db.reviews.find_by_assignment(@assignment.id)
-    assert_equal [review], @db.reviews.for_reviewer(@reviewer.id)
+    assert_equal [review], @db.reviews.for_reviewer(@reviewer.id, exam_id: @exam.id)
     assert_equal [review], @db.reviews.for_user_question(@question_assignment.id)
     assert_includes review.to_s, 'Grade: 9'
     assert_includes review.to_s, 'Text: Good work'
@@ -59,6 +59,6 @@ describe 'Review assignments and submissions' do
     assert_equal first.id, updated.id
     assert_equal 8, updated.grade
     assert_equal 'Updated', updated.text
-    assert_equal 1, @db.reviews.count_for_reviewer(@reviewer.id)
+    assert_equal 1, @db.reviews.count_for_reviewer(@reviewer.id, exam_id: @exam.id)
   end
 end

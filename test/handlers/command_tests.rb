@@ -103,8 +103,9 @@ describe Handler::Command do
     dbl.exams.set_state(exam.id, :answering)
     dbl.users.upsert(telegram_id: 100, level: :privileged, name: 'Teacher')
     user = dbl.users.upsert(telegram_id: 123, level: :regular, name: 'user')
-    dbl.questions.upsert(number: 1, variant: 1, text: 'Q1')
-    original = dbl.questions.upsert(number: 1, variant: 2, text: 'Q2')
+    dbl.questions.upsert(exam_id: exam.id, number: 1, variant: 1, text: 'Q1')
+    original = dbl.questions.upsert(exam_id: exam.id, number: 1, variant: 2, text: 'Q2')
+    dbl.memberships.join(exam.id, user.id)
     assignment = dbl.user_questions.assign(exam_id: exam.id, user_id: user.id, question_id: original.id)
     mock_api = Minitest::Mock.new
     mock_api.expect(:send_message, nil, chat_id: 123, text: 'User 123 name changed from user to New Name')
@@ -129,6 +130,7 @@ describe 'Resending assigned questions' do
     @db.users.upsert(telegram_id: @teacher.id, level: :privileged, name: 'Teacher')
     @student_record = @db.users.upsert(telegram_id: @student.id, level: :regular, name: 'Иван Петров')
     @exam = @db.exams.create('exam')
+    @db.memberships.join(@exam.id, @student_record.id)
   end
 
   after do
@@ -136,7 +138,7 @@ describe 'Resending assigned questions' do
   end
 
   def assign_variant(number, variant, text, student = @student_record)
-    question = @db.questions.upsert(number: number, variant: variant, text: text)
+    question = @db.questions.upsert(exam_id: @exam.id, number: number, variant: variant, text: text)
     @db.user_questions.assign(exam_id: @exam.id, user_id: student.id, question_id: question.id)
   end
 
@@ -170,7 +172,8 @@ describe 'Resending assigned questions' do
 
   it 'asks for an ID when several students have the same registered name' do
     assign_variant(1, 2, 'First question')
-    @db.users.upsert(telegram_id: 300, level: :regular, name: @student_record.username)
+    other = @db.users.upsert(telegram_id: 300, level: :regular, name: @student_record.username)
+    @db.memberships.join(@exam.id, other.id)
 
     assert_equal "100 : Multiple students match \"Иван Петров\". Use a Telegram ID from /users.\n",
                  run_command('/resendquestions Иван Петров')
@@ -208,7 +211,7 @@ describe 'Resending assigned questions' do
   end
 
   it 'reuses saved assignments when an instructor starts the exam again' do
-    @db.questions.upsert(number: 1, variant: 1, text: 'Other variant')
+    @db.questions.upsert(exam_id: @exam.id, number: 1, variant: 1, text: 'Other variant')
     assignment = assign_variant(1, 2, 'Original variant')
     @db.exams.set_state(@exam.id, :answering)
 
@@ -222,7 +225,7 @@ describe 'Resending assigned questions' do
 
   it 'uses the first of several legacy assignments for lookup, answers, and resending' do
     original = assign_variant(1, 2, 'Original variant')
-    duplicate = @db.questions.upsert(number: 1, variant: 1, text: 'Extra variant')
+    duplicate = @db.questions.upsert(exam_id: @exam.id, number: 1, variant: 1, text: 'Extra variant')
     @db.execute('INSERT INTO userquestions (exam, user, question) VALUES (?, ?, ?)',
                 @exam.id, @student_record.id, duplicate.id)
     @db.exams.set_state(@exam.id, :answering)

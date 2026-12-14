@@ -11,8 +11,6 @@ require 'tempfile'
 require_relative 'dblayer'
 require_relative 'exam_deliveries'
 
-N_REVIEWERS = 2
-
 class Handler
   attr_accessor :dbl # test purposes only
 
@@ -29,7 +27,7 @@ class Handler
   end
 
   class Command
-    COMMANDS = %w[help register].freeze
+    COMMANDS = %w[help register exams join].freeze
 
     def initialize(api, tguser, dbl, admin_id: nil)
       @api = api
@@ -58,26 +56,43 @@ class Handler
       user = @dbl.users.find_by_telegram_id(@tguser.id)
       return update_existing_user(user, name) if user&.privileged?
 
-      exam = exam_record
-      return reply('No exam to register') unless exam
-      if %i[reviewing grading].include?(exam.state) || @dbl.exams.registration_closed?(exam.id)
-        return reply('Exam not accepting registers now: review has started')
+      all_exams = @dbl.exams.all
+      return reply('No exam to register') if all_exams.empty?
+      return enroll(all_exams.first, name) if all_exams.one?
+
+      if user&.regular?
+        update_existing_user(user, name)
+      else
+        @dbl.users.upsert(telegram_id: @tguser.id, level: :regular, name: name)
+        log_registration(@tguser.id, name, 'regular')
       end
-      return update_existing_user(user, name) if user&.regular?
+      reply('Use /exams to see exam codes and /join <exam code> to register for one.')
+    end
 
-      queue = deliveries(exam, :answering)
-      created = @dbl.transaction(:immediate) do
-        next unless @dbl.exams.find_by_name(exam.name)&.state == exam.state
-        next if @dbl.exams.registration_closed?(exam.id) || @dbl.users.find_by_telegram_id(@tguser.id)&.regular?
+    def exams
+      user = @dbl.users.find_by_telegram_id(@tguser.id)
+      joined = user ? @dbl.memberships.exams_for(user.id) : []
+      available = @dbl.exams.all
+      return reply('No exams yet') if available.empty?
 
-        user = @dbl.users.upsert(telegram_id: @tguser.id, level: :regular, name: name)
-        assign_questions(user, exam, queue) if exam.state == :answering
-        user
-      end
-      return reply('Registration changed. Check the exam status and try again.') unless created
+      reply(available.map do |exam|
+        details = registration_open?(exam) ? 'registration open' : 'registration closed'
+        details += ', joined' if joined.include?(exam.id)
+        "#{exam.name} | #{exam.type} | #{exam.state} | #{details}"
+      end.join("\n"))
+    end
 
-      log_registration(@tguser.id, name, 'regular')
-      queue.drain(chat_id: @tguser.id) if exam.state == :answering
+    def join(rest = '')
+      return reply('The instructor has not registered yet') unless @dbl.users.administrator?
+      return reply('Instructors cannot enroll as students') if @dbl.users.find_by_telegram_id(@tguser.id)&.privileged?
+
+      code, name = rest.strip.split(/\s+/, 2)
+      return reply('Usage: /join <exam code> [name]') unless code
+
+      exam = @dbl.exams.find_by_name(code)
+      return reply("Unknown exam #{code.inspect}. Use /exams to list exam codes.") unless exam
+
+      enroll(exam, name, preserve_name: name.nil?)
     end
 
     def help
@@ -86,8 +101,50 @@ class Handler
 
     private
 
-    def exam_record
-      @dbl.exams.find_by_name('exam')
+    def exam_context(rest = '', missing: 'No exam')
+      code, arguments = rest.strip.split(/\s+/, 2)
+      explicit = @dbl.exams.find_by_name(code) if code
+      return [explicit, arguments.to_s] if explicit
+
+      available = @dbl.exams.all
+      return [available.first, rest.strip] if available.one?
+
+      reply(available.empty? ? missing : 'Specify an exam code from /exams')
+      nil
+    end
+
+    def registration_open?(exam)
+      exam.workflow.allows?(exam.state, :join) && !@dbl.exams.registration_closed?(exam.id)
+    end
+
+    def enroll(exam, name, preserve_name: false)
+      user = @dbl.users.find_by_telegram_id(@tguser.id)
+      name = preserve_name && user ? user.username : determine_name(name.to_s)
+      return reply('Exam not accepting registers now: review has started') unless registration_open?(exam)
+
+      queue = deliveries(exam)
+      result = @dbl.transaction(:immediate) do
+        current = @dbl.exams.find_by_id(exam.id)
+        next unless current && current.state == exam.state && registration_open?(current)
+
+        user = @dbl.users.find_by_telegram_id(@tguser.id)
+        next :existing if user && @dbl.memberships.member?(exam.id, user.id)
+
+        user = @dbl.users.upsert(telegram_id: @tguser.id, level: :regular, name: name) unless user&.regular?
+        @dbl.memberships.join(exam.id, user.id)
+        assign_questions(user, exam, queue) if exam.workflow.allows?(exam.state, :receive_questions)
+        user
+      end
+      return reply('Registration changed. Check the exam status and try again.') unless result
+      return update_existing_user(user, name) if result == :existing
+
+      log_registration(@tguser.id, result.username, 'regular')
+      reply("Joined exam #{exam.name}") if exam_label(exam)
+      queue.drain(chat_id: @tguser.id) if exam.workflow.allows?(exam.state, :receive_questions)
+    end
+
+    def exam_label(exam)
+      exam.name unless exam.name == 'exam' && @dbl.exams.all.one?
     end
 
     def determine_name(name)
@@ -112,7 +169,7 @@ class Handler
     end
 
     def deliveries(exam, stage = exam.state)
-      ExamDeliveries.new(@dbl, @api, exam.id, stage)
+      ExamDeliveries.new(@dbl, @api, exam.id, stage, label: exam_label(exam))
     end
 
     def update_existing_user(user, name)
@@ -141,8 +198,8 @@ class Handler
 
     def assign_questions(user, exam, queue)
       Logger.print "Assigning questions for user: #{user.username}"
-      n_questions = @dbl.questions.n_questions
-      n_variants = @dbl.questions.n_variants
+      n_questions = @dbl.questions.n_questions(exam.id)
+      n_variants = @dbl.questions.n_variants(exam.id)
       prng = Random.new
       assigned = @dbl.questions.assigned_to(exam_id: exam.id, user_id: user.id)
                      .to_h { |question| [question.number, question] }
@@ -154,7 +211,7 @@ class Handler
     end
 
     def assign_question(user, exam, number, variant)
-      question = @dbl.questions.find_by_number_and_variant(number, variant)
+      question = @dbl.questions.find_by_number_and_variant(number, variant, exam_id: exam.id)
       raise "Question #{number}/#{variant} not found" unless question
 
       assignment = @dbl.user_questions.assign(exam_id: exam.id, user_id: user.id, question_id: question.id)
@@ -167,14 +224,18 @@ class Handler
       "Question #{question.number}, variant #{question.variant}: #{question.text}"
     end
 
-    def send_question(user, question)
-      @api.send_message(chat_id: user.userid, text: question_message(question))
+    def send_question(user, question, exam)
+      label = exam_label(exam)
+      text = question_message(question)
+      @api.send_message(chat_id: user.userid, text: label ? "[#{label}] #{text}" : text)
     end
 
     def help_text
       <<~HELP
         Available commands:
-        /register [name] - Register yourself as user
+        /exams - List exams
+        /join <exam code> [name] - Register for an exam
+        /register [name] - Set your name
         /help - Show this help
       HELP
     end
@@ -218,76 +279,78 @@ class Handler
     end
 
     def addquestion(rest = '')
-      return reply('The question bank is frozen for this exam') if @dbl.questions.frozen_bank?
+      exam, arguments = exam_context(rest, missing: 'Use /addexam before adding questions')
+      return unless exam
+      return reply('The question bank is frozen for this exam') if @dbl.questions.frozen_bank?(exam.id)
 
-      fields = rest.match(/\A([1-9]\d{0,8})\s+([1-9]\d{0,8})\s+(\S.*)\z/m)
-      return reply('Usage: /addquestion <question number> <variant number> <text>') unless fields
+      fields = arguments.match(/\A([1-9]\d{0,8})\s+([1-9]\d{0,8})\s+(\S.*)\z/m)
+      return reply('Usage: /addquestion <exam code> <question number> <variant number> <text>') unless fields
 
-      @dbl.questions.upsert(number: fields[1].to_i, variant: fields[2].to_i, text: fields[3])
+      @dbl.questions.upsert(exam_id: exam.id, number: fields[1].to_i, variant: fields[2].to_i, text: fields[3])
       reply('question added or updated')
     end
 
-    def questions
-      allq = @dbl.questions.to_a
-      @api.send_message(chat_id: @tguser.id, text: '--- all questions ---')
-      allq.each do |qst|
-        @api.send_message(chat_id: @tguser.id, text: "#{qst.number} #{qst.variant} #{qst.text}")
-      end
-      @api.send_message(chat_id: @tguser.id, text: '---')
+    def questions(rest = '')
+      exam, arguments = exam_context(rest)
+      return unless exam
+      return reply('Usage: /questions <exam code>') unless arguments.empty?
 
-      reply('Question bank must contain consecutive question numbers with the same variants') unless @dbl.questions.valid_count
+      reply('--- all questions ---')
+      @dbl.questions.for_exam(exam.id).each { |question| reply("#{question.number} #{question.variant} #{question.text}") }
+      reply('---')
+      reply('Question bank must contain consecutive question numbers with the same variants') unless @dbl.questions.valid_count(exam.id)
     end
 
     def resendquestions(rest = '')
-      key = rest.strip
-      if key.empty?
-        @api.send_message(chat_id: @tguser.id, text: 'Usage: /resendquestions <Telegram ID or registered name>')
-        return
-      end
+      return reply('Usage: /resendquestions <exam code> <Telegram ID or registered name>') if rest.strip.empty?
 
-      exam = exam_record
-      unless exam
-        @api.send_message(chat_id: @tguser.id, text: 'No exam to resend questions for')
-        return
-      end
+      exam, key = exam_context(rest, missing: 'No exam to resend questions for')
+      return unless exam
+      return reply('Usage: /resendquestions <exam code> <Telegram ID or registered name>') if key.empty?
 
-      student = resend_recipient(key)
+      student = resend_recipient(key, exam)
       return unless student
 
       questions = @dbl.questions.assigned_to(exam_id: exam.id, user_id: student.id)
       recipient = "#{student.username} (#{student.userid})"
-      if questions.empty?
-        @api.send_message(chat_id: @tguser.id, text: "No assigned questions for #{recipient}")
-        return
-      end
+      return reply("No assigned questions for #{recipient}") if questions.empty?
 
-      sent = questions.count { |question| send_question(student, question) }
-      @api.send_message(chat_id: @tguser.id, text: "Resent #{sent}/#{questions.size} assigned questions to #{recipient}")
+      sent = questions.count { |question| send_question(student, question, exam) }
+      reply("Resent #{sent}/#{questions.size} assigned questions to #{recipient}")
     end
 
-    def addexam(_rest = '')
-      if @dbl.exams.create('exam')
-        @api.send_message(chat_id: @tguser.id, text: 'Exam added')
+    def addexam(rest = '')
+      code, type, extra = rest.strip.split(/\s+/, 3)
+      code ||= 'exam'
+      type ||= ExamWorkflows::DEFAULT
+      return reply('Usage: /addexam <exam code> [type]') if extra || !code.match?(/\A[a-z][a-z0-9_-]{0,39}\z/i)
+      return reply("Unknown exam type #{type.inspect}. Available: #{ExamWorkflows::TYPES.keys.join(', ')}") unless ExamWorkflows.valid?(type)
+
+      if @dbl.exams.create(code.downcase, type: type)
+        reply("Exam added: #{code.downcase} (#{type})")
       else
-        @api.send_message(chat_id: @tguser.id, text: 'Exam already exists, currently only one exam possible')
+        reply("Exam #{code.downcase} already exists")
       end
     end
 
-    def startexam(_rest = '')
-      exam = exam_record || @dbl.exams.create('exam')
-      return reply('Exam currently not in stopped mode') unless exam&.state == :stopped
+    def startexam(rest = '')
+      exam, arguments = exam_context(rest)
+      return unless exam
+      return reply('Usage: /startexam <exam code>') unless arguments.empty?
+      return reply('Exam currently not in stopped mode') unless exam.workflow.allows?(exam.state, :start)
 
-      queue = deliveries(exam, :answering)
+      phase = exam.workflow.next_phase(:start)
+      queue = deliveries(exam, phase)
       prepared = @dbl.transaction(:immediate) do
-        next :phase_changed unless exam_record&.state == :stopped
+        next :phase_changed unless @dbl.exams.find_by_id(exam.id)&.state == exam.state
 
-        count = @dbl.questions.valid_count
+        count = @dbl.questions.valid_count(exam.id)
         next false unless count
 
         @dbl.exams.freeze_questions(exam.id, count)
-        @dbl.deliveries.reset(exam.id, :answering)
-        @dbl.users.regular.each { |user| assign_questions(user, exam, queue) }
-        @dbl.exams.set_state(exam.id, :answering)
+        @dbl.deliveries.reset(exam.id, phase)
+        @dbl.memberships.students(exam.id).each { |user| assign_questions(user, exam, queue) }
+        @dbl.exams.set_state(exam.id, phase)
       end
       return reply('Exam phase changed while preparing questions') if prepared == :phase_changed
       return reply('Cannot start exam: the question bank is empty or has missing questions or variants') unless prepared
@@ -296,68 +359,61 @@ class Handler
       report_deliveries(queue)
     end
 
-    def stopexam(_rest = '')
-      exam = exam_record
-      unless exam
-        @api.send_message(chat_id: @tguser.id, text: 'No exam to stop')
-        return
-      end
-      if exam.state == :stopped
-        @api.send_message(chat_id: @tguser.id, text: 'Exam already stopped')
-        return
-      end
-      @dbl.exams.set_state(exam.id, :stopped)
-      @api.send_message(chat_id: @tguser.id, text: 'Exam stopped')
+    def stopexam(rest = '')
+      exam, arguments = exam_context(rest, missing: 'No exam to stop')
+      return unless exam
+      return reply('Usage: /stopexam <exam code>') unless arguments.empty?
+      return reply('Exam already stopped') if exam.state == :stopped
+
+      @dbl.exams.set_state(exam.id, exam.workflow.next_phase(:stop))
+      reply('Exam stopped')
     end
 
     def startreview(rest = '')
-      exam = exam_record
-      return reply('No exam to start review') unless exam
-      legacy_review = exam.state == :reviewing && !@dbl.deliveries.planned?(exam.id, :reviewing)
-      return reply('Exam currently not in answering mode') unless exam.state == :answering || legacy_review
-      return if deliveries_block_transition?(exam, rest, 'startreview')
+      exam, arguments = exam_context(rest, missing: 'No exam to start review')
+      return unless exam
+      return reply('Usage: /startreview <exam code> [force]') unless ['', 'force'].include?(arguments)
 
-      queue = deliveries(exam, :reviewing)
+      phase = exam.workflow.next_phase(:start_review)
+      return reply('This exam type has no separate review phase') unless phase
+
+      legacy_review = exam.state == phase && !@dbl.deliveries.planned?(exam.id, phase)
+      return reply('Exam currently not in answering mode') unless exam.workflow.allows?(exam.state, :start_review) || legacy_review
+      return if deliveries_block_transition?(exam, arguments, 'startreview')
+
+      queue = deliveries(exam, phase)
       prepared = @dbl.transaction(:immediate) do
-        next :phase_changed unless exam_record&.state == exam.state
-        next :phase_changed if legacy_review && @dbl.deliveries.planned?(exam.id, :reviewing)
+        next :phase_changed unless @dbl.exams.find_by_id(exam.id)&.state == exam.state
+        next :phase_changed if legacy_review && @dbl.deliveries.planned?(exam.id, phase)
 
-        students = @dbl.answers.users_with_answers
-        next false if students.size <= N_REVIEWERS
+        next false unless exam.workflow.new(@dbl, exam).plan_reviews(queue)
 
-        @dbl.deliveries.reset(exam.id, :reviewing)
-        students.each_with_index do |student, index|
-          peers = students.rotate(index + 1).first(students.size - 1)
-          @dbl.answers.for_user(student.id).each { |answer| queue_review_tasks(queue, answer, peers) }
-        end
-        @dbl.exams.close_registration(exam.id)
-        @dbl.exams.set_state(exam.id, :reviewing)
+        @dbl.exams.set_state(exam.id, phase)
       end
       return reply('Exam phase changed while preparing reviews') if prepared == :phase_changed
-      return reply("At least #{N_REVIEWERS + 1} students must submit answers before peer review") unless prepared
+      return reply("At least #{exam.workflow.minimum_participants} students must submit answers before peer review") unless prepared
 
       report_deliveries(queue)
     end
 
     def setgrades(rest = '')
-      exam = exam_record
-      return reply('No exam to set grades') unless exam
-      return reply('Exam currently not in reviewing mode') unless exam.state == :reviewing
-      return if deliveries_block_transition?(exam, rest, 'setgrades')
+      exam, arguments = exam_context(rest, missing: 'No exam to set grades')
+      return unless exam
+      return reply('Usage: /setgrades <exam code> [force]') unless ['', 'force'].include?(arguments)
+      return reply('Exam currently not in reviewing mode') unless exam.workflow.allows?(exam.state, :grade)
+      return if deliveries_block_transition?(exam, arguments, 'setgrades')
 
       count = @dbl.exams.question_count(exam.id)
       return reply('Cannot calculate grades without a valid frozen question bank') unless count&.positive?
 
-      queue = deliveries(exam, :grading)
+      phase = exam.workflow.next_phase(:grade)
+      queue = deliveries(exam, phase)
       prepared = @dbl.transaction(:immediate) do
-        next :phase_changed unless exam_record&.state == :reviewing
+        next :phase_changed unless @dbl.exams.find_by_id(exam.id)&.state == exam.state
 
-        students = @dbl.answers.users_with_answers
-        next false unless review_plan_complete?(students)
+        next false unless exam.workflow.new(@dbl, exam).plan_grades(queue, count)
 
-        @dbl.deliveries.reset(exam.id, :grading)
-        students.each { |user| queue_grade(queue, user, count) }
-        @dbl.exams.set_state(exam.id, :grading)
+        @dbl.exams.set_state(exam.id, phase)
       end
       return reply('Exam phase changed while preparing grades') if prepared == :phase_changed
       return reply('Cannot calculate grades before two peer reviewers are assigned to every answer') unless prepared
@@ -365,15 +421,21 @@ class Handler
       report_deliveries(queue)
     end
 
-    def retrydeliveries(_rest = '')
-      exam = exam_record
-      return reply('There is no active exam stage') unless exam && exam.state != :stopped
+    def retrydeliveries(rest = '')
+      exam, arguments = exam_context(rest)
+      return unless exam
+      return reply('Usage: /retrydeliveries <exam code>') unless arguments.empty?
+      return reply('There is no active exam stage') if exam.state == :stopped
 
       report_deliveries(deliveries(exam), confirm: true)
     end
 
-    def answerstat(_rest = '')
-      stat = @dbl.reports.answer_stats
+    def answerstat(rest = '')
+      exam, arguments = exam_context(rest, missing: "ANSWERS:\nNo exam")
+      return unless exam
+      return reply('Usage: /answerstat <exam code>') unless arguments.empty?
+
+      stat = @dbl.reports.answer_stats(exam.id)
 
       apitext = stat.map do |student|
         <<~REPORT
@@ -388,9 +450,9 @@ class Handler
     end
 
     def answersof(rest = '')
-      re = /(.+)/m
-      tgid = rest.match(re).to_s
-      unless tgid
+      exam, tgid = exam_context(rest)
+      return unless exam
+      if tgid.empty?
         @api.send_message(chat_id: @tguser.id, text: 'Wrong command format: specify tgid')
         return
       end
@@ -399,7 +461,7 @@ class Handler
         @api.send_message(chat_id: @tguser.id, text: "No such user: #{tgid}")
         return
       end
-      apitext = @dbl.answers.for_user(dbuser.id).map do |dbansw|
+      apitext = @dbl.answers.for_user(dbuser.id, exam_id: exam.id).map do |dbansw|
         dbqst = @dbl.questions.find_for_user_question(dbansw.user_question_id)
         <<~REPORT
           Question:
@@ -417,8 +479,12 @@ class Handler
       end
     end
 
-    def reviewstat(_rest = '')
-      stat = @dbl.reports.review_stats
+    def reviewstat(rest = '')
+      exam, arguments = exam_context(rest)
+      return unless exam
+      return reply('Usage: /reviewstat <exam code>') unless arguments.empty?
+
+      stat = @dbl.reports.review_stats(exam.id)
       apitext = stat.map do |student|
         <<~REPORT
           Student: @#{student[:username]} (#{student[:telegram_id]})
@@ -432,9 +498,9 @@ class Handler
     end
 
     def reviewsof(rest = '')
-      re = /(.+)/m
-      tgid = rest.match(re).to_s
-      unless tgid
+      exam, tgid = exam_context(rest)
+      return unless exam
+      if tgid.empty?
         @api.send_message(chat_id: @tguser.id, text: 'Wrong command format: specify tgid')
         return
       end
@@ -443,7 +509,7 @@ class Handler
         @api.send_message(chat_id: @tguser.id, text: "No such user: #{tgid}")
         return
       end
-      apitext = @dbl.reviews.for_reviewer(dbuser.id).filter_map do |dbreview|
+      apitext = @dbl.reviews.for_reviewer(dbuser.id, exam_id: exam.id).filter_map do |dbreview|
         assignment = @dbl.review_assignments.find_for_reviewer(dbreview.assignment_id, reviewer_id: dbuser.id)
         next unless assignment
 
@@ -467,13 +533,13 @@ class Handler
     end
 
     def reviewsfor(rest = '')
-      re = /(.+)/m
-      tgid = rest.match(re).to_s
-      unless tgid
+      exam, tgid = exam_context(rest)
+      return unless exam
+      if tgid.empty?
         @api.send_message(chat_id: @tguser.id, text: 'Wrong command format: specify tgid')
         return
       end
-      reviews = @dbl.reports.reviews_received(tgid)
+      reviews = @dbl.reports.reviews_received(tgid, exam_id: exam.id)
 
       apitext = reviews.map do |review|
         <<~REVIEW
@@ -521,12 +587,12 @@ class Handler
 
     private
 
-    def resend_recipient(key)
+    def resend_recipient(key, exam)
       students = if key.match?(/\A[0-9]+\z/)
                    user = @dbl.users.find_by_telegram_id(key)
                    user&.regular? ? [user] : []
                  else
-                   @dbl.users.regular_by_name(key)
+                   @dbl.users.regular_by_name(key).select { |user| @dbl.memberships.member?(exam.id, user.id) }
                  end
       return students.first if students.one?
 
@@ -554,79 +620,29 @@ class Handler
       pending = @dbl.deliveries.pending_count(exam.id, exam.state)
       return false if pending.zero?
 
-      reply("#{pending} exam messages are pending. Use /retrydeliveries or /#{command} force to advance anyway.")
+      code = exam_label(exam)
+      suffix = code ? " #{code}" : ''
+      reply("#{pending} exam messages are pending. Use /retrydeliveries#{suffix} or /#{command}#{suffix} force to advance anyway.")
       true
-    end
-
-    def review_plan_complete?(students)
-      students.size > N_REVIEWERS && students.all? do |student|
-        @dbl.answers.for_user(student.id).all? do |answer|
-          @dbl.review_assignments.reviewers_for_question(answer.user_question_id).size >= N_REVIEWERS
-        end
-      end
-    end
-
-    def queue_grade(queue, user, question_count)
-      reviewed = @dbl.reviews.count_for_reviewer(user.id)
-      required = @dbl.review_assignments.count_for_reviewer(user.id)
-      if reviewed < required
-        queue.enqueue(user.userid, "You haven't done your reviewing due.\nDone #{reviewed} of #{required}\nYou will not be graded")
-        return
-      end
-
-      sum = @dbl.answers.for_user(user.id).sum { |answer| queue_feedback(queue, user.userid, answer) }
-      queue.enqueue(user.userid, "Your approx grade is #{(sum.to_f / question_count).round}")
-    end
-
-    def queue_feedback(queue, chat_id, answer)
-      question = @dbl.questions.find_for_user_question(answer.user_question_id)
-      reviews = @dbl.reviews.for_user_question(answer.user_question_id)
-      if reviews.empty?
-        queue.enqueue(chat_id, "Sorry, answer to question #{question.number} had no reviews")
-        return 0
-      end
-
-      queue.enqueue(chat_id, "Reviews for your question #{question.number}\n--- Question text ---\n#{question.text}\n")
-      reviews.each do |review|
-        queue.enqueue(chat_id, "--- Review text ---\n#{review.text}\n-------------------\nReview grade: #{review.grade}\n")
-      end
-      (reviews.sum(&:grade).to_f / reviews.length).round
-    end
-
-    def queue_review_tasks(queue, answer, peers)
-      existing_ids = @dbl.review_assignments.reviewers_for_question(answer.user_question_id)
-      existing, available = peers.partition { |peer| existing_ids.include?(peer.id) }
-      reviewers = existing + available.first([N_REVIEWERS - existing.size, 0].max)
-      question = @dbl.questions.find_for_user_question(answer.user_question_id)
-      reviewers.each do |reviewer|
-        assignment = @dbl.review_assignments.assign(reviewer_id: reviewer.id, user_question_id: answer.user_question_id)
-        queue.enqueue(reviewer.userid, <<~TEXT)
-          Review assignment: #{assignment.id}
-          --- Question ---
-          #{question.text}
-          --- Answer ---
-          #{answer.text}
-        TEXT
-        queue.enqueue(reviewer.userid, "You was assigned review #{assignment.id}. Please review it thoroughly.")
-      end
     end
 
     def help_text
       <<~HELP
-        /addquestion n v text
-        /questions
-        /resendquestions <Telegram ID or registered name>
+        /exams
+        /addquestion exam n v text
+        /questions exam
+        /resendquestions exam <Telegram ID or registered name>
         /users
-        /retrydeliveries
-        /addexam
-        /startexam
-        /startreview [force]
-        /setgrades [force]
-        /stopexam
-        /answersof tguser
-        /answerstat
-        /reviewsof tguser
-        /reviewstat
+        /retrydeliveries exam
+        /addexam exam [peer_review]
+        /startexam exam
+        /startreview exam [force]
+        /setgrades exam [force]
+        /stopexam exam
+        /answersof exam tguser
+        /answerstat exam
+        /reviewsof exam tguser
+        /reviewstat exam
         /reload
         /exit
       HELP
@@ -637,215 +653,126 @@ class Handler
     COMMANDS = (Command::COMMANDS + %w[answer lookup_question lookup_answer review lookup_review]).freeze
 
     def answer(rest = '')
-      exam = exam_record
-      unless exam
-        @api.send_message(chat_id: @tguser.id, text: 'No exam to send answer')
-        return
+      exam, arguments = exam_context(rest, missing: 'No exam to send answer')
+      return unless exam
+      return reply('Exam not accepting answers now') unless exam.workflow.allows?(exam.state, :submit)
+
+      match = arguments.match(/\A(\d+)\s+(\S.*)\z/m)
+      return reply('You need to specify question number and answer text') unless match
+
+      number = match[1].to_i
+      return unless check_question_number(exam, number)
+
+      question = assigned_question(exam, number)
+      return reply("You don't have this question yet.") unless question
+
+      saved = @dbl.transaction(:immediate) do
+        current = @dbl.exams.find_by_id(exam.id)
+        next unless current.workflow.allows?(current.state, :submit)
+
+        current.workflow.new(@dbl, current).record_answer(question, match[2])
       end
-      if exam.state != :answering
-        @api.send_message(chat_id: @tguser.id, text: 'Exam not accepting answers now')
-        return
-      end
+      return reply('Exam not accepting answers now') unless saved
 
-      re = /(?<qid>\d+)\s+(?<answer>.+)/m
-      match = rest.match(re)
-      Logger.print "<#{rest}> -> <#{match}>"
-
-      unless match && match[:qid] && match[:answer]
-        @api.send_message(chat_id: @tguser.id, text: 'You need to specify question number and answer text')
-        return
-      end
-
-      n = match[:qid].to_i
-      t = match[:answer]
-
-      return unless check_question_number(n)
-
-      uqst = assigned_question(exam, n)
-
-      if uqst.nil?
-        @api.send_message(chat_id: @tguser.id, text: "You don't have this question yet.")
-        return
-      end
-
-      answ = @dbl.answers.upsert(user_question_id: uqst.id, text: t)
-      raise 'uqid changed in process' unless answ.user_question_id == uqst.id
-
-      @api.send_message(chat_id: @tguser.id, text: "Answer recorded to #{uqst.id}")
+      reply("Answer recorded to #{question.id}")
     end
 
     def lookup_question(rest = '')
-      re = /(\d+)/m
-      m = rest.match(re).to_a
-      n = m[1].to_i
+      exam, number = exam_context(rest, missing: 'No exam to lookup')
+      return unless exam
+      return unless check_question_number(exam, question_number(number))
 
-      return unless check_question_number(n)
-
-      exam = exam_record
-      unless exam
-        @api.send_message(chat_id: @tguser.id, text: 'No exam to lookup')
-        return
-      end
-
-      uqst = assigned_question(exam, n)
-
-      if uqst.nil?
-        @api.send_message(chat_id: @tguser.id, text: "You don't have this question yet.")
-        return
-      end
-
-      qst = @dbl.questions.find_by_id(uqst.question_id)
-
-      if qst.nil?
-        @api.send_message(chat_id: @tguser.id, text: "You don't have this question yet.")
-        return
-      end
-
-      @api.send_message(chat_id: @tguser.id, text: qst.text)
+      assignment = assigned_question(exam, question_number(number))
+      question = @dbl.questions.find_by_id(assignment.question_id) if assignment
+      reply(question ? question.text : "You don't have this question yet.")
     end
 
     def lookup_answer(rest = '')
-      re = /(\d+)/m
-      m = rest.match(re).to_a
-      n = m[1].to_i
+      exam, number = exam_context(rest, missing: 'No exam to lookup')
+      return unless exam
+      return unless check_question_number(exam, question_number(number))
+      return reply('Exam not accepting answers now') unless exam.workflow.allows?(exam.state, :submit)
 
-      unless n
-        @api.send_message(chat_id: @tguser.id, text: 'Wrong command format: specify n')
-        return
-      end
+      assignment = assigned_question(exam, question_number(number))
+      return reply("You don't have this question yet.") unless assignment
 
-      return unless check_question_number n
-
-      exam = exam_record
-      unless exam
-        @api.send_message(chat_id: @tguser.id, text: 'No exam to lookup')
-        return
-      end
-
-
-      if exam.state != :answering
-        @api.send_message(chat_id: @tguser.id, text: 'Exam not accepting answers now')
-        return
-      end
-
-      uqst = assigned_question(exam, n)
-
-      if uqst.nil?
-        @api.send_message(chat_id: @tguser.id, text: "You don't have this question yet.")
-        return
-      end
-
-      answ = @dbl.answers.find_by_user_question(uqst.id)
-
-      if answ.nil?
-        @api.send_message(chat_id: @tguser.id, text: "You haven't answered yet.")
-        return
-      end
-
-      @api.send_message(chat_id: @tguser.id, text: answ.text)
+      answer = @dbl.answers.find_by_user_question(assignment.id)
+      reply(answer ? answer.text : "You haven't answered yet.")
     end
 
     def review(rest = '')
-      exam = exam_record
-      unless exam
-        @api.send_message(chat_id: @tguser.id, text: 'No exam to post review')
-        return
+      match = rest.strip.match(/\A(\d+)\s+(\-?\d+)\s+(\S.*)\z/m)
+      return reply('You need to specify review number, grade and review text') unless match
+
+      id, grade = match[1].to_i, match[2].to_i
+      return reply('Grade shall be 1 .. 10') unless (1..10).cover?(grade)
+
+      user = @dbl.users.find_by_telegram_id(@tguser.id)
+      assignment = @dbl.review_assignments.find_for_reviewer(id, reviewer_id: user.id)
+      return reply("#{id} is not your review assignment") unless assignment
+
+      exam = exam_for_review(assignment)
+      saved = @dbl.transaction(:immediate) do
+        current = @dbl.exams.find_by_id(exam.id)
+        next unless current.workflow.allows?(current.state, :review)
+
+        current.workflow.new(@dbl, current).record_review(assignment, grade, match[3])
       end
+      return reply('Exam not accepting reviews now') unless saved
 
-
-      if exam.state != :reviewing
-        @api.send_message(chat_id: @tguser.id, text: 'Exam not accepting reviews now')
-        return
-      end
-
-      re = /(?<urid>\d+)\s+(?<grade>-?\d+)\s+(?<review>.+)/m
-      match = rest.match(re)
-
-      Logger.print "<#{rest}> -> <#{match}>"
-
-      unless match && match[:urid] && match[:grade] && match[:review]
-        @api.send_message(chat_id: @tguser.id, text: 'You need to specify review number, grade and review text')
-        return
-      end
-
-      urid = match[:urid].to_i
-      g = match[:grade].to_i
-      t = match[:review]
-
-      if (g < 1) || (g > 10)
-        @api.send_message(chat_id: @tguser.id, text: 'Grade shall be 1 .. 10')
-        return
-      end
-
-      dbuser = @dbl.users.find_by_telegram_id(@tguser.id)
-      assignment = @dbl.review_assignments.find_for_reviewer(urid, reviewer_id: dbuser.id)
-      unless assignment
-        @api.send_message(chat_id: @tguser.id, text: "#{urid} is not your review assignment")
-        return
-      end
-
-      @dbl.reviews.upsert(assignment_id: assignment.id, grade: g, text: t)
-      @api.send_message(chat_id: @tguser.id, text: "Review assignment #{urid} recorded/updated")
-
-      userreq = @dbl.review_assignments.count_for_reviewer(dbuser.id)
-      userrevs = @dbl.reviews.count_for_reviewer(dbuser.id)
-      @api.send_message(chat_id: @tguser.id, text: "You sent #{userrevs} out of #{userreq} required reviews")
+      reply("Review assignment #{id} recorded/updated")
+      required = @dbl.review_assignments.count_for_reviewer(user.id, exam_id: exam.id)
+      submitted = @dbl.reviews.count_for_reviewer(user.id, exam_id: exam.id)
+      reply("You sent #{submitted} out of #{required} required reviews")
     end
 
     def lookup_review(rest = '')
-      re = /(\d+)/m
-      m = rest.match(re).to_a
-      urid = m[1].to_i
+      id = question_number(rest)
+      user = @dbl.users.find_by_telegram_id(@tguser.id)
+      assignment = @dbl.review_assignments.find_for_reviewer(id, reviewer_id: user.id)
+      return reply("#{id} is not your review assignment") unless assignment
 
-      exam = exam_record
-      unless exam
-        @api.send_message(chat_id: @tguser.id, text: 'No exam to post review')
-        return
-      end
+      exam = exam_for_review(assignment)
+      return reply('Exam not accepting reviews now') unless exam.workflow.allows?(exam.state, :review)
 
-
-      if exam.state != :reviewing
-        @api.send_message(chat_id: @tguser.id, text: 'Exam not accepting reviews now')
-        return
-      end
-
-      dbuser = @dbl.users.find_by_telegram_id(@tguser.id)
-      assignment = @dbl.review_assignments.find_for_reviewer(urid, reviewer_id: dbuser.id)
-      unless assignment
-        @api.send_message(chat_id: @tguser.id, text: "#{urid} is not your review assignment")
-        return
-      end
       review = @dbl.reviews.find_by_assignment(assignment.id)
-      if review.nil?
-        @api.send_message(chat_id: @tguser.id, text: "#{urid} review not found")
-        return
-      end
-      @api.send_message(chat_id: @tguser.id, text: "#{urid} review info. Grade: #{review.grade}. Text: #{review.text}")
+      reply(review ? "#{id} review info. Grade: #{review.grade}. Text: #{review.text}" : "#{id} review not found")
     end
 
     private
 
+    def exam_for_review(assignment)
+      question = @dbl.user_questions.find_by_id(assignment.user_question_id)
+      @dbl.exams.find_by_id(question.exam_id)
+    end
+
     def assigned_question(exam, number)
       user = @dbl.users.find_by_telegram_id(@tguser.id)
+      return unless @dbl.memberships.member?(exam.id, user.id)
+
       @dbl.user_questions.find_for_user(exam_id: exam.id, user_id: user.id, number: number)
     end
 
-    def check_question_number(n)
-      nn = @dbl.questions.n_questions
-      if (n > nn) || (n < 1)
-        @api.send_message(chat_id: @tguser.id,
-                          text: "Question have incorrect number #{n}. Allowed range: [1 .. #{nn}].")
-        return false
-      end
-      true
+    def question_number(text)
+      text.strip.match?(/\A[0-9]{1,16}\z/) ? text.to_i : 0
+    end
+
+    def check_question_number(exam, number)
+      count = @dbl.questions.n_questions(exam.id).to_i
+      return true if (1..count).cover?(number)
+
+      reply("Question have incorrect number #{number}. Allowed range: [1 .. #{count}].")
+      false
     end
 
     def help_text
       <<~HELP
+        /exams -- list exams.
+        /join exam [name] -- register for an exam.
         /register [name] -- change your name.
-        /answer n text -- send answer to nth question in your exam ticket. Text can be multi-line.
-        /lookup_question n -- lookup your nth question.
-        /lookup_answer n -- lookup your answer to nth question.
+        /answer exam n text -- send an answer to question n.
+        /lookup_question exam n -- look up question n.
+        /lookup_answer exam n -- look up your answer to question n.
         /review r grade text -- send review assignment r, set grade (from 1 to 10), send explanation.
         /lookup_review r -- lookup your review assignment in r's review.
       HELP

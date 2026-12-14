@@ -13,20 +13,22 @@ require_relative 'telegram_text'
 require_relative 'logger'
 
 class ExamDeliveries
-  def initialize(db, api, exam_id, stage)
+  def initialize(db, api, exam_id, stage, label: nil)
     @store = db.deliveries
     @api = api
     @exam_id = exam_id
     @stage = stage
+    @label = label
   end
 
   def enqueue(chat_id, text)
+    text = "[#{@label}] #{text}" if @label
     TelegramText.chunks(text).each { |part| @store.enqueue(@exam_id, @stage, chat_id, part) }
   end
 
   def drain(chat_id: nil)
     messages = @store.pending(@exam_id, @stage, chat_id: chat_id)
-    return messages.size if @store.wait_until(@exam_id, @stage) > Time.now.to_i
+    return messages.size if @store.wait_until > Time.now.to_i
 
     blocked = Set.new
     messages.each do |id, recipient, body|
