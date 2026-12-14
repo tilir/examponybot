@@ -12,6 +12,7 @@ require 'minitest/spec'
 require 'minitest/mock'
 require 'ostruct'
 require 'handlers'
+require 'pseudoapi'
 
 # Configure once at the beginning (disable for clean test output)
 Logger.set_verbose(false)
@@ -97,38 +98,143 @@ describe Handler::Command do
     mock_api.verify
   end
 
-  it 'assigns questions when a student registers with a new name during the exam' do
+  it 'changes an existing student name without drawing a new variant during the exam' do
     exam = dbl.exams.create('exam')
     dbl.exams.set_state(exam.id, :answering)
     user = dbl.users.upsert(telegram_id: 123, level: :regular, name: 'user')
-
     dbl.questions.upsert(number: 1, variant: 1, text: 'Q1')
-    dbl.questions.upsert(number: 2, variant: 1, text: 'Q2')
-    dbl.questions.upsert(number: 1, variant: 2, text: 'Q3')
-    dbl.questions.upsert(number: 2, variant: 2, text: 'Q4')
-
-    assert_equal 2, dbl.questions.n_questions
-    assert_equal 2, dbl.questions.n_variants
-    refute_predicate dbl.exams, :empty?
-    assert(dbl.users.regular.any? { |u| u.userid == user.userid })
-
-    exam = dbl.exams.find_by_name('exam')
-
-    refute_equal exam.state, :stopped
-
+    original = dbl.questions.upsert(number: 1, variant: 2, text: 'Q2')
+    assignment = dbl.user_questions.assign(exam_id: exam.id, user_id: user.id, question_id: original.id)
     mock_api = Minitest::Mock.new
-    mock_api.expect(:send_message, nil) do |h|
-      h[:chat_id] == 123 && h[:text].include?('name changed')
-    end
-    mock_api.expect(:send_message, nil) do |h|
-      h[:chat_id] == 123 && h[:text].include?('Question 1, variant')
-    end
-    mock_api.expect(:send_message, nil) do |h|
-      h[:chat_id] == 123 && h[:text].include?('Question 2, variant')
-    end
+    mock_api.expect(:send_message, nil, chat_id: 123, text: 'User 123 name changed from user to New Name')
 
     cmd = Handler::Command.new(mock_api, tguser, dbl)
-    cmd.register
+    cmd.register('New Name')
+
     mock_api.verify
+    assert_equal 'New Name', dbl.users.find_by_telegram_id(123).username
+    assert_equal [assignment], dbl.user_questions.all
+  end
+end
+
+describe 'Resending assigned questions' do
+  before do
+    @handler = Handler.new(':memory:')
+    @db = @handler.dbl
+    @api = PseudoApi.new
+    @chat = PseudoChat.new(1)
+    @teacher = PseudoTGUser.new(100, 'Teacher')
+    @student = PseudoTGUser.new(200, 'student')
+    @db.users.upsert(telegram_id: @teacher.id, level: :privileged, name: 'Teacher')
+    @student_record = @db.users.upsert(telegram_id: @student.id, level: :regular, name: 'Иван Петров')
+    @exam = @db.exams.create('exam')
+  end
+
+  after do
+    @handler.shutdown
+  end
+
+  def assign_variant(number, variant, text, student = @student_record)
+    question = @db.questions.upsert(number: number, variant: variant, text: text)
+    @db.user_questions.assign(exam_id: @exam.id, user_id: student.id, question_id: question.id)
+  end
+
+  def run_command(text, sender = @teacher)
+    @handler.process_message(@api, PseudoMessage.new(sender, @chat, text))
+    @api.text!
+  end
+
+  it 'resends only the saved variants to the requested Telegram ID in question order' do
+    assign_variant(2, 1, 'Second question')
+    assign_variant(1, 2, 'First question')
+    other_student = @db.users.upsert(telegram_id: 300, level: :regular, name: 'Other Student')
+    assign_variant(1, 1, 'Other variant', other_student)
+    @db.exams.set_state(@exam.id, :reviewing)
+    @db.execute('PRAGMA query_only = ON')
+
+    output = run_command('/resendquestions 200')
+
+    assert_equal <<~TEXT, output
+      200 : Question 1, variant 2: First question
+      200 : Question 2, variant 1: Second question
+      100 : Resent 2/2 assigned questions to Иван Петров (200)
+    TEXT
+  end
+
+  it 'finds a student by an exact name with spaces' do
+    assign_variant(1, 2, 'First question')
+
+    assert_includes run_command('/resendquestions Иван Петров'), '200 : Question 1, variant 2: First question'
+  end
+
+  it 'asks for an ID when several students have the same registered name' do
+    assign_variant(1, 2, 'First question')
+    @db.users.upsert(telegram_id: 300, level: :regular, name: @student_record.username)
+
+    assert_equal "100 : Multiple students match \"Иван Петров\". Use a Telegram ID from /users.\n",
+                 run_command('/resendquestions Иван Петров')
+  end
+
+  it 'reports missing students and assignments' do
+    assert_equal "100 : No regular student found for \"999\"\n", run_command('/resendquestions 999')
+    assert_equal "100 : No regular student found for \"100\"\n", run_command('/resendquestions 100')
+    assert_equal "100 : No assigned questions for Иван Петров (200)\n", run_command('/resendquestions 200')
+  end
+
+  it 'exposes the command only to instructors' do
+    assign_variant(1, 2, 'First question')
+
+    assert_includes run_command('/help'), '/resendquestions'
+
+    output = run_command('/resendquestions 200', @student)
+
+    assert_includes output, 'Unknown command /resendquestions'
+    refute_includes output, 'First question'
+  end
+
+  it 'reports how many questions Telegram accepted when a send fails' do
+    assign_variant(1, 2, 'First question')
+    assign_variant(2, 1, 'Second question')
+    send_message = @api.method(:send_message)
+    transport = lambda do |chat_id:, text:|
+      send_message.call(chat_id: chat_id, text: text) unless chat_id == @student.id && text.include?('First question')
+    end
+
+    output = @api.stub(:send_message, transport) { run_command('/resendquestions 200') }
+
+    assert_includes output, '200 : Question 2, variant 1: Second question'
+    assert_includes output, '100 : Resent 1/2 assigned questions to Иван Петров (200)'
+  end
+
+  it 'reuses saved assignments when an instructor starts the exam again' do
+    @db.questions.upsert(number: 1, variant: 1, text: 'Other variant')
+    assignment = assign_variant(1, 2, 'Original variant')
+    @db.exams.set_state(@exam.id, :answering)
+
+    run_command('/stopexam')
+    output = run_command('/startexam')
+
+    assert_includes output, '200 : Question 1, variant 2: Original variant'
+    refute_includes output, 'Other variant'
+    assert_equal [assignment], @db.user_questions.all
+  end
+
+  it 'uses the first of several legacy assignments for lookup, answers, and resending' do
+    original = assign_variant(1, 2, 'Original variant')
+    duplicate = @db.questions.upsert(number: 1, variant: 1, text: 'Extra variant')
+    @db.execute('INSERT INTO userquestions (exam, user, question) VALUES (?, ?, ?)',
+                @exam.id, @student_record.id, duplicate.id)
+    @db.exams.set_state(@exam.id, :answering)
+    assignments = @db.user_questions.all
+
+    assert_equal "200 : Original variant\n", run_command('/lookup_question 1', @student)
+    assert_equal "200 : Answer recorded to #{original.id}\n", run_command('/answer 1 My answer', @student)
+    assert_equal 'My answer', @db.answers.find_by_user_question(original.id).text
+
+    output = run_command('/resendquestions 200')
+
+    assert_includes output, '200 : Question 1, variant 2: Original variant'
+    refute_includes output, 'Extra variant'
+    assert_equal assignments, @db.user_questions.all
   end
 end

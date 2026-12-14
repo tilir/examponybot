@@ -41,6 +41,12 @@ module DBCollections
       User.new(*row) if row
     end
 
+    def regular_by_name(name)
+      @db.execute(<<~SQL, name, UserStates.to_i(:regular)).map { |row| User.new(*row) }
+        SELECT id, userid, username, privlevel FROM users WHERE username = ? AND privlevel = ?
+      SQL
+    end
+
     def upsert(telegram_id:, level:, name:)
       raise ArgumentError, 'telegram_id, level and name must be provided' if telegram_id.nil? || level.nil? || name.nil?
 
@@ -93,6 +99,17 @@ module DBCollections
         WHERE uq.id = ?
       SQL
       Question.new(*row) if row
+    end
+
+    def assigned_to(exam_id:, user_id:)
+      rows = @db.execute(<<~SQL, exam_id, user_id)
+        SELECT q.id, q.number, q.variant, q.question
+        FROM userquestions uq
+        JOIN questions q ON q.id = uq.question
+        WHERE uq.exam = ? AND uq.user = ?
+        ORDER BY q.number, uq.id
+      SQL
+      rows.map { |row| Question.new(*row) }.uniq(&:number)
     end
 
     def find_by_number_and_variant(number, variant)
@@ -174,29 +191,28 @@ module DBCollections
     end
 
     def assign(exam_id:, user_id:, question_id:)
-      raise ArgumentError, 'question_id cannot be nil' if question_id.nil?
-
-      query = 'SELECT id, exam, user, question FROM userquestions WHERE exam = ? AND user = ? AND question = ?'
-      ids = [exam_id, user_id, question_id]
       @db.transaction(:immediate) do
-        row = @db.get_first_row(query, *ids)
-        next UserQuestion.new(*row) if row
+        number = @db.get_first_value('SELECT number FROM questions WHERE id = ?', question_id)
+        raise ArgumentError, "Unknown question ID #{question_id.inspect}" unless number
 
-        @db.execute('INSERT INTO userquestions (exam, user, question) VALUES (?, ?, ?)', *ids)
-        UserQuestion.new(*@db.get_first_row(query, *ids))
+        existing = find_for_user(exam_id: exam_id, user_id: user_id, number: number)
+        next existing if existing
+
+        @db.execute('INSERT INTO userquestions (exam, user, question) VALUES (?, ?, ?)', exam_id, user_id, question_id)
+        find_for_user(exam_id: exam_id, user_id: user_id, number: number)
       end
     end
 
     def find_for_user(exam_id:, user_id:, number:)
-      rows = @db.execute(<<~SQL, exam_id, user_id, number)
+      # Use the first assignment if an older bot issued more than one variant.
+      row = @db.get_first_row(<<~SQL, exam_id, user_id, number)
         SELECT uq.id, uq.exam, uq.user, uq.question
         FROM userquestions uq
         JOIN questions q ON uq.question = q.id
         WHERE uq.exam = ? AND uq.user = ? AND q.number = ?
+        ORDER BY uq.id LIMIT 1
       SQL
-      raise "Found #{rows.size} questions for user #{user_id}, exam #{exam_id}, number #{number}" if rows.size > 1
-
-      UserQuestion.new(*rows.first) unless rows.empty?
+      UserQuestion.new(*row) if row
     end
   end
 

@@ -85,8 +85,11 @@ class Handler
     end
 
     def register_user(userid, name)
-      existing_user = @dbl.users.find_by_telegram_id(userid)
-      handle_existing_or_new_user(existing_user, userid, name)
+      user = @dbl.users.find_by_telegram_id(userid)
+      return create_regular_user(userid, name) unless user
+
+      update_existing_user(user, name)
+      nil
     end
 
     def create_privileged_user(userid, name)
@@ -95,22 +98,12 @@ class Handler
       end
     end
 
-    def handle_existing_or_new_user(user, userid, name)
-      if user
-        update_existing_user(user, userid, name)
-      else
-        create_regular_user(userid, name)
-      end
-    end
-
-    def update_existing_user(user, userid, name)
+    def update_existing_user(user, name)
       if user.username == name
-        log_already_registered(userid, name)
-        nil
+        log_already_registered(user.userid, name)
       else
-        @dbl.users.update_name(user.id, name).tap do
-          log_name_change(userid, user.username, name)
-        end
+        @dbl.users.update_name(user.id, name)
+        log_name_change(user.userid, user.username, name)
       end
     end
 
@@ -140,14 +133,23 @@ class Handler
       n_questions = @dbl.questions.n_questions
       n_variants = @dbl.questions.n_variants
       prng = Random.new
+      assigned = @dbl.questions.assigned_to(exam_id: exam.id, user_id: user.id)
+                     .to_h { |question| [question.number, question] }
 
       (1..n_questions).each do |n|
-        variant = prng.rand(1..n_variants)
-        question = @dbl.questions.find_by_number_and_variant(n, variant)
-        raise "Question #{n}/#{variant} not found" unless question
-        @dbl.user_questions.assign(exam_id: exam.id, user_id: user.id, question_id: question.id)
+        question = assigned[n] || assign_question(user, exam, n, prng.rand(1..n_variants))
         send_question(user, question)
       end
+    end
+
+    def assign_question(user, exam, number, variant)
+      question = @dbl.questions.find_by_number_and_variant(number, variant)
+      raise "Question #{number}/#{variant} not found" unless question
+
+      assignment = @dbl.user_questions.assign(exam_id: exam.id, user_id: user.id, question_id: question.id)
+      return question if assignment.question_id == question.id
+
+      @dbl.questions.find_by_id(assignment.question_id)
     end
 
     def send_question(user, question)
@@ -259,6 +261,33 @@ class Handler
       return unless nn * nv != allq.length
 
       @api.send_message(chat_id: @tguser.id, text: "Warning: #{nn} * #{nv} != #{allq.length}")
+    end
+
+    def resendquestions(rest = '')
+      key = rest.strip
+      if key.empty?
+        @api.send_message(chat_id: @tguser.id, text: 'Usage: /resendquestions <Telegram ID or registered name>')
+        return
+      end
+
+      exam = exam_record
+      unless exam
+        @api.send_message(chat_id: @tguser.id, text: 'No exam to resend questions for')
+        return
+      end
+
+      student = resend_recipient(key)
+      return unless student
+
+      questions = @dbl.questions.assigned_to(exam_id: exam.id, user_id: student.id)
+      recipient = "#{student.username} (#{student.userid})"
+      if questions.empty?
+        @api.send_message(chat_id: @tguser.id, text: "No assigned questions for #{recipient}")
+        return
+      end
+
+      sent = questions.count { |question| send_question(student, question) }
+      @api.send_message(chat_id: @tguser.id, text: "Resent #{sent}/#{questions.size} assigned questions to #{recipient}")
     end
 
     def addexam(_rest = '')
@@ -525,6 +554,24 @@ class Handler
 
     private
 
+    def resend_recipient(key)
+      students = if key.match?(/\A[0-9]+\z/)
+                   user = @dbl.users.find_by_telegram_id(key)
+                   user&.regular? ? [user] : []
+                 else
+                   @dbl.users.regular_by_name(key)
+                 end
+      return students.first if students.one?
+
+      text = if students.empty?
+               "No regular student found for #{key.inspect}"
+             else
+               "Multiple students match #{key.inspect}. Use a Telegram ID from /users."
+             end
+      @api.send_message(chat_id: @tguser.id, text: text)
+      nil
+    end
+
     # utils
     def qualify_users(api, tguser)
       allu = @dbl.answers.users_with_answers
@@ -584,6 +631,7 @@ class Handler
       <<~HELP
         /addquestion n v text
         /questions
+        /resendquestions <Telegram ID or registered name>
         /users
         /addexam [name]
         /startexam [name]

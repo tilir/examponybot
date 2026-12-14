@@ -14,6 +14,10 @@ require 'logged_telegram_api'
 require 'pseudoapi'
 
 describe LoggedTelegramApi do
+  let(:handshake_error) do
+    Faraday::SSLError.new('SSL_connect returned=1 errno=0 state=error: unexpected eof while reading')
+  end
+
   it 'logs registration and question messages with their destination in normal mode' do
     handler = Handler.new(':memory:')
     api = LoggedTelegramApi.new(PseudoApi.new)
@@ -69,6 +73,84 @@ describe LoggedTelegramApi do
 
     assert_empty stdout
     assert_equal "Telegram send failed for chat 200: IOError\n", stderr
+  end
+
+  it 'retries the same message after a TLS handshake EOF' do
+    telegram = PseudoApi.new
+    api = LoggedTelegramApi.new(telegram)
+    delays = []
+    requests = []
+    send_message = lambda do |**message|
+      requests << message
+      raise handshake_error if requests.one?
+
+      :sent
+    end
+
+    stdout, stderr = capture_io do
+      telegram.stub(:send_message, send_message) do
+        api.stub(:sleep, ->(delay) { delays << delay }) do
+          assert_equal :sent, api.send_message(chat_id: 200, text: 'Question')
+        end
+      end
+    end
+
+    assert_equal [{ chat_id: 200, text: 'Question' }] * 2, requests
+    assert_equal [0.25], delays
+    assert_equal "Telegram sent to chat 200: message \"Question\"\n", stdout
+    assert_includes stderr, 'Telegram TLS handshake interrupted for chat 200'
+  end
+
+  it 'continues sending questions to other students after exhausting TLS retries' do
+    handler = Handler.new(':memory:')
+    telegram = PseudoApi.new
+    api = LoggedTelegramApi.new(telegram)
+    teacher = PseudoTGUser.new(100, 'Teacher')
+    chat = PseudoChat.new(1)
+    handler.process_message(telegram, PseudoMessage.new(teacher, chat, '/register'))
+    handler.process_message(telegram, PseudoMessage.new(teacher, chat, '/addexam'))
+    handler.process_message(telegram, PseudoMessage.new(teacher, chat, '/addquestion 1 1 Explain binary search.'))
+    [200, 300].each do |id|
+      student = PseudoTGUser.new(id, "Student#{id}")
+      handler.process_message(telegram, PseudoMessage.new(student, chat, '/register'))
+    end
+
+    requests = []
+    send_message = lambda do |**message|
+      requests << message
+      raise handshake_error if message[:chat_id] == 200
+    end
+
+    stdout, stderr = capture_io do
+      telegram.stub(:send_message, send_message) do
+        api.stub(:sleep, nil) { handler.process_message(api, PseudoMessage.new(teacher, chat, '/startexam')) }
+      end
+    end
+
+    assert_equal([100, 200, 200, 200, 300], requests.map { |message| message[:chat_id] })
+    assert_includes stdout, 'Telegram sent to chat 300: message "Question 1, variant 1: Explain binary search."'
+    refute_includes stdout, 'Telegram sent to chat 200'
+    assert_includes stderr, 'Telegram send failed for chat 200: Faraday::SSLError - SSL_connect'
+    assert_equal 2, handler.dbl.user_questions.all.size
+  ensure
+    handler&.shutdown
+  end
+
+  it 'logs other TLS failures without retrying' do
+    telegram = PseudoApi.new
+    api = LoggedTelegramApi.new(telegram)
+    send_message = ->(**) { raise Faraday::SSLError, 'SSL_read: unexpected eof while reading' }
+
+    stdout, stderr = capture_io do
+      telegram.stub(:send_message, send_message) do
+        api.stub(:sleep, ->(*) { flunk 'Retried a send after a TLS read error' }) do
+          assert_nil api.send_message(chat_id: 200, text: 'Question')
+        end
+      end
+    end
+
+    assert_empty stdout
+    assert_includes stderr, 'Telegram send failed for chat 200: Faraday::SSLError - SSL_read'
   end
 
   it 'logs a document caption and forwards the upload' do

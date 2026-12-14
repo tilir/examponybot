@@ -57,6 +57,8 @@ The bot logs each outgoing Telegram message to the console as soon as Telegram
 accepts it. Each log line shows the destination chat ID and the message text,
 including registration confirmations, assigned questions, review assignments,
 and grades. Failed sends show the chat ID and error type on standard error.
+If the TLS connection closes during the handshake, the bot retries the send
+up to twice. Persistent TLS failures are logged and processing continues.
 Use `--verbose` to also see incoming commands and diagnostics.
 
 Open a private chat with the bot using the instructor's Telegram account and
@@ -138,6 +140,7 @@ and send `/addexam` from the instructor's account.
 | Command | What it does |
 | --- | --- |
 | `/users` | Lists users and their Telegram IDs |
+| `/resendquestions ID` or `/resendquestions First Last` | Resends a student's assigned question variants |
 | `/answerstat`, `/reviewstat` | Shows answer and review statistics |
 | `/answersof ID` | Shows a student's answers |
 | `/reviewsof ID` | Shows the reviews a student wrote |
@@ -147,6 +150,12 @@ and send `/addexam` from the instructor's account.
 | `/exit` | Stops the bot process |
 
 For commands that take an `ID`, use the numeric Telegram ID listed by `/users`.
+When resending questions by name, enter the student's exact registered name.
+Use the Telegram ID when several students share a name. The command keeps the
+existing assignments and reports how many messages Telegram accepted.
+Changing a registered name preserves the student's assigned variants. If an
+older version assigned several variants of one question, the first assignment
+is used for lookup, answer submission, and resending.
 
 ## Tests
 

@@ -7,9 +7,12 @@
 # Logs outgoing Telegram messages and documents with their destination chat.
 #------------------------------------------------------------------------------
 
+require 'faraday'
 require_relative 'logger'
 
 class LoggedTelegramApi
+  HANDSHAKE_RETRY_DELAYS = [0.25, 0.5].freeze
+
   def initialize(api)
     @api = api
   end
@@ -30,13 +33,31 @@ class LoggedTelegramApi
 
   private
 
-  def log_send(chat_id, description)
-    response = yield
+  def log_send(chat_id, description, &request)
+    response = send_with_handshake_retry(chat_id, &request)
+  rescue Faraday::SSLError => e
+    Logger.error("Telegram send failed for chat #{chat_id}: #{e.class} - #{e.message}")
+    nil
   rescue StandardError => e
     Logger.error("Telegram send failed for chat #{chat_id}: #{e.class}")
     raise
   else
     Logger.info("Telegram sent to chat #{chat_id}: #{description}")
     response
+  end
+
+  def send_with_handshake_retry(chat_id)
+    delays = HANDSHAKE_RETRY_DELAYS.dup
+    begin
+      yield
+    rescue Faraday::SSLError => e
+      # SSL_connect failed before the request was sent. An EOF during a read is ambiguous.
+      delay = delays.shift
+      raise unless delay && e.message.match?(/\bSSL_connect\b.*unexpected eof while reading/i)
+
+      Logger.error("Telegram TLS handshake interrupted for chat #{chat_id}, retrying send in #{delay}s")
+      sleep(delay)
+      retry
+    end
   end
 end
