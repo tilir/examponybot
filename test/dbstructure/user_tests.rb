@@ -35,6 +35,17 @@ describe DBCollections::Users do
     @db.close
   end
 
+  it 'bootstraps the instructor once and preserves the existing profile' do
+    user = @db.users.upsert(telegram_id: 100, level: :regular, name: 'Instructor')
+    administrator = @db.users.bootstrap_administrator(100)
+
+    assert_equal user.id, administrator.id
+    assert_equal user.username, administrator.username
+    assert_predicate administrator, :privileged?
+    assert_nil @db.users.bootstrap_administrator(200)
+    assert_nil @db.users.find_by_telegram_id(200)
+  end
+
   it 'distinguishes the Telegram ID from the database ID' do
     user = @db.users.upsert(telegram_id: 100, level: :privileged, name: 'Admin')
 

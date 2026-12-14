@@ -160,6 +160,12 @@ module Schema
     );
     CREATE INDEX IF NOT EXISTS pending_deliveries ON deliveries (exam, stage, sent, id);
 
+    CREATE TABLE IF NOT EXISTS telegram_exit_offsets (
+      bot_id TEXT PRIMARY KEY NOT NULL,
+      next_offset INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    );
+
     INSERT OR IGNORE INTO exam_question_banks (exam, question_count, registration_closed)
       SELECT e.id, COALESCE((SELECT MAX(number) FROM questions q WHERE q.exam = e.id), 0),
         CASE WHEN e.state IN (2, 3) OR EXISTS (

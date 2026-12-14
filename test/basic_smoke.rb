@@ -24,23 +24,15 @@ describe 'Privileged User Registration' do
     cleanup_test_env
   end
 
-  it 'successfully registers admin user' do
-    # Check initial empty state
-    assert_empty @dbl.users, 'User table should be empty initially'
-
-    # Simulate registration command
-    register_msg = PseudoMessage.new(@prepod, @chat, '/register')
-    @handler.process_message(@api, register_msg)
-
-    # Verify bot response
-    assert_includes @api.text!, 'registered as privileged'
-
-    # Verify database state
-    refute_empty @dbl.users, 'User should be added to database'
+  it 'grants privileges to the configured admin user on startup' do
     dbuser = @dbl.users.find_by_telegram_id(@prepod.id)
 
-    assert dbuser
-    assert_equal :privileged, UserStates.to_sym(dbuser.privlevel), 'User should have privileged status'
+    assert_predicate dbuser, :privileged?
+
+    help = PseudoMessage.new(@prepod, @chat, '/help')
+    @handler.process_message(@api, help)
+
+    assert_includes @api.text!, '/exit'
   end
 end
 

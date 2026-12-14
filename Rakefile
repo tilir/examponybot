@@ -24,7 +24,8 @@ test_files = [
   'test/dbstructure/user_tests.rb',
   'test/handlers/command_tests.rb',
   'test/exam_workflow_tests.rb',
-  'test/logged_telegram_api_tests.rb'
+  'test/logged_telegram_api_tests.rb',
+  'test/telegram_exit_tests.rb'
 ]
 
 Rake::TestTask.new(:test) do |t|

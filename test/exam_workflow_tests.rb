@@ -44,10 +44,12 @@ describe 'Exam workflow safeguards' do
     [200, 300, 400].each { |id| command('/answer 1 Sample answer', id) }
   end
 
-  it 'allows only the configured account to bootstrap the instructor' do
-    assert_includes command('/register Other', 200), 'The instructor has not registered yet'
+  it 'allows instructor commands immediately for the configured account' do
+    assert_predicate @db.users.find_by_telegram_id(100), :privileged?
+    assert_includes command('/help'), '/exit'
+    assert_includes command('/register Other', 200), 'No exam to register'
     assert_nil @db.users.find_by_telegram_id(200)
-    assert_includes command('/register Instructor'), 'registered as privileged'
+    assert_includes command('/register Instructor'), 'name changed from 100 to Instructor'
     command('/addexam')
 
     assert_includes command('/register Student', 200), 'registered as regular'
@@ -64,6 +66,21 @@ describe 'Exam workflow safeguards' do
 
     assert_includes command('/startexam', 200), 'Unknown command /startexam'
     assert_equal :stopped, @db.exams.find_by_name('exam').state
+  end
+
+  it 'shows exit only to the instructor and accepts it without an exam code' do
+    prepare_exam(200)
+    command('/addexam another peer_review')
+
+    assert_includes command('/help'), '/exit'
+    refute_includes command('/help', 200), '/exit'
+
+    student = PseudoMessage.new(PseudoTGUser.new(200, 'Student'), PseudoChat.new(200), '/exit')
+    teacher = PseudoMessage.new(PseudoTGUser.new(100, 'Instructor'), PseudoChat.new(100), '/exit')
+
+    refute @handler.process_message(@api, student)
+    assert_includes @api.text!, 'Unknown command /exit'
+    assert @handler.process_message(@api, teacher)
   end
 
   it 'rejects invalid banks and freezes the valid bank even after stopping' do

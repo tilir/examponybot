@@ -40,6 +40,15 @@ module DBCollections
       @db.get_first_value('SELECT 1 FROM users WHERE privlevel = ? LIMIT 1', UserStates.to_i(:privileged)) == 1
     end
 
+    def bootstrap_administrator(telegram_id)
+      @db.transaction(:immediate) do
+        next if administrator?
+
+        user = find_by_telegram_id(telegram_id)
+        upsert(telegram_id: telegram_id, level: :privileged, name: user&.username || telegram_id.to_s)
+      end
+    end
+
     def find_by_telegram_id(telegram_id)
       row = @db.get_first_row('SELECT id, userid, username, privlevel FROM users WHERE userid = ?', telegram_id)
       User.new(*row) if row
@@ -492,6 +501,26 @@ module DBCollections
 
     def reset(exam_id, stage)
       @db.execute('DELETE FROM deliveries WHERE exam = ? AND stage = ?', exam_id, ExamStates.to_i(stage))
+    end
+  end
+
+  class TelegramExitOffsets
+    def initialize(db)
+      @db = db
+    end
+
+    def remember(bot_id, offset, expires_at)
+      @db.execute('INSERT OR REPLACE INTO telegram_exit_offsets (bot_id, next_offset, expires_at) VALUES (?, ?, ?)',
+                  bot_id, offset, expires_at)
+    end
+
+    def pending(bot_id, now)
+      @db.get_first_value('SELECT next_offset FROM telegram_exit_offsets WHERE bot_id = ? AND expires_at > ?',
+                          bot_id, now)
+    end
+
+    def confirmed(bot_id, offset)
+      @db.execute('DELETE FROM telegram_exit_offsets WHERE bot_id = ? AND next_offset = ?', bot_id, offset)
     end
   end
 

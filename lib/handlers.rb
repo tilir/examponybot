@@ -16,7 +16,7 @@ class Handler
 
   def initialize(dbname, admin_id: nil)
     @dbl = DBLayer.new(dbname)
-    @admin_id = admin_id
+    @dbl.users.bootstrap_administrator(admin_id) if admin_id
     return unless block_given?
 
     begin
@@ -29,11 +29,10 @@ class Handler
   class Command
     COMMANDS = %w[help register exams join].freeze
 
-    def initialize(api, tguser, dbl, admin_id: nil)
+    def initialize(api, tguser, dbl)
       @api = api
       @tguser = tguser
       @dbl = dbl
-      @admin_id = admin_id
     end
 
     def try_call(meth, *args)
@@ -51,7 +50,7 @@ class Handler
 
     def register(name = '')
       name = determine_name(name)
-      return register_instructor(name) unless @dbl.users.administrator?
+      return reply('An instructor has not been configured yet') unless @dbl.users.administrator?
 
       user = @dbl.users.find_by_telegram_id(@tguser.id)
       return update_existing_user(user, name) if user&.privileged?
@@ -83,7 +82,7 @@ class Handler
     end
 
     def join(rest = '')
-      return reply('The instructor has not registered yet') unless @dbl.users.administrator?
+      return reply('An instructor has not been configured yet') unless @dbl.users.administrator?
       return reply('Instructors cannot enroll as students') if @dbl.users.find_by_telegram_id(@tguser.id)&.privileged?
 
       code, name = rest.strip.split(/\s+/, 2)
@@ -153,19 +152,6 @@ class Handler
 
     def reply(text)
       @api.send_message(chat_id: @tguser.id, text: text)
-    end
-
-    def register_instructor(name)
-      return reply('The instructor has not registered yet') unless @tguser.id == @admin_id
-
-      created = @dbl.transaction(:immediate) do
-        next if @dbl.users.administrator?
-
-        @dbl.users.upsert(telegram_id: @tguser.id, level: :privileged, name: name)
-      end
-      return reply('An instructor is already registered') unless created
-
-      log_registration(@tguser.id, name, 'privileged')
     end
 
     def deliveries(exam, stage = exam.state)
@@ -810,12 +796,12 @@ class Handler
     dbuser = @dbl.users.find_by_telegram_id(tguser.id)
 
     # case when no user present
-    return Command.new(api, tguser, @dbl, admin_id: @admin_id) unless dbuser
+    return Command.new(api, tguser, @dbl) unless dbuser
 
     # regular case
     case UserStates.to_sym(dbuser.privlevel)
     when :nonexistent
-      Command.new(api, tguser, @dbl, admin_id: @admin_id)
+      Command.new(api, tguser, @dbl)
     when :privileged
       PrivilegedCommand.new(api, tguser, @dbl)
     else

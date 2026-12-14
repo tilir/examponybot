@@ -33,7 +33,7 @@ describe LoggedTelegramApi do
       handler.process_message(api, PseudoMessage.new(teacher, chat, '/startexam'))
     end
 
-    assert_includes stdout, 'Telegram sent to chat 100: message "User 100 registered as privileged: Teacher"'
+    assert_includes stdout, 'Telegram sent to chat 100: message "User 100 name changed from 100 to Teacher"'
     assert_includes stdout, 'Telegram sent to chat 200: message "User 200 registered as regular: Student"'
     assert_includes stdout, 'Telegram sent to chat 200: message "Question 1, variant 1: Explain binary search."'
     assert_empty stderr

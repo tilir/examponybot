@@ -62,9 +62,10 @@ If the TLS connection closes during the handshake, the bot retries the send
 up to twice. Persistent TLS failures are logged and processing continues.
 Use `--verbose` to also see incoming commands and diagnostics.
 
-Open a private chat with the bot using the instructor's Telegram account and
-send `/register First Last`. Only the configured ID can register the first
-instructor. A database with an existing instructor can be reopened without
+On startup, the bot grants instructor privileges to `--admin-id` if the
+database has no instructor. Open a private chat and use `/help` to see the
+instructor commands immediately. Use `/register First Last` to set a display
+name. A database with an existing instructor can be reopened without
 `--admin-id`. Create an exam and add its questions before inviting students.
 
 ## Create an exam and add questions
@@ -150,7 +151,11 @@ The following commands require instructor privileges.
 | `/reviewsfor cpp-winter ID` | Shows the reviews a student received for the exam |
 | `/dumpdb` | Sends a text dump of the entire database |
 | `/reload` | Reopens the database file |
-| `/exit` | Stops the bot process |
+| `/exit` | Confirms shutdown in the instructor's private chat and stops the bot process |
+
+On shutdown, the bot acknowledges `/exit` to Telegram. If the acknowledgement
+fails, the next start resumes polling past that command. Later updates remain
+in Telegram's queue.
 
 Use the numeric Telegram ID from `/users` if several students in an exam
 share a display name. Changing names preserves existing memberships and

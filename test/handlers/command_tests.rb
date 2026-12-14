@@ -26,10 +26,10 @@ describe Handler::Command do
     dbl.clear_all! if dbl.respond_to?(:clear_all!)
   end
 
-  it 'registers the configured instructor as privileged' do
-    assert_predicate dbl.users, :empty?
+  it 'lets the configured instructor set a name' do
+    dbl.users.bootstrap_administrator(tguser.id)
     mock_api = Minitest::Mock.new
-    cmd = Handler::Command.new(mock_api, tguser, dbl, admin_id: tguser.id)
+    cmd = Handler::Command.new(mock_api, tguser, dbl)
     mock_api.expect(:send_message, nil) do |h|
       # puts ""
       # puts "+++ #{h[:text]}"
@@ -46,11 +46,8 @@ describe Handler::Command do
   end
 
   it 'registers next users as regular' do
+    dbl.users.bootstrap_administrator(tguser.id)
     mock_api = Minitest::Mock.new
-    mock_api.expect(:send_message, nil) do |h|
-      h[:chat_id] == tguser.id && h[:text].include?('First')
-    end
-    Handler::Command.new(mock_api, tguser, dbl, admin_id: tguser.id).register('First')
 
     mock_api.expect(:send_message, nil) do |h|
       h[:chat_id] == tguser.id && h[:text].include?('added')
@@ -71,13 +68,14 @@ describe Handler::Command do
   end
 
   it 'uses username if name is not given' do
+    dbl.users.bootstrap_administrator(tguser.id)
     mock_api = Minitest::Mock.new
 
     mock_api.expect(:send_message, nil) do |h|
       h[:chat_id] == 123 && h[:text].include?('testuser')
     end
 
-    cmd = Handler::Command.new(mock_api, tguser, dbl, admin_id: tguser.id)
+    cmd = Handler::Command.new(mock_api, tguser, dbl)
     cmd.register
 
     assert_equal 'testuser', dbl.users.find_by_telegram_id(tguser.id).username
@@ -85,13 +83,14 @@ describe Handler::Command do
   end
 
   it 'uses userid as fallback name' do
+    dbl.users.bootstrap_administrator(tguser.id)
     tguser_no_username = OpenStruct.new(id: 123, username: nil)
     mock_api = Minitest::Mock.new
     mock_api.expect(:send_message, nil) do |h|
       h[:chat_id] == 123 && h[:text].include?('123')
     end
 
-    cmd = Handler::Command.new(mock_api, tguser_no_username, dbl, admin_id: tguser_no_username.id)
+    cmd = Handler::Command.new(mock_api, tguser_no_username, dbl)
     cmd.register
 
     assert_equal '123', dbl.users.find_by_telegram_id(tguser.id).username
@@ -110,7 +109,7 @@ describe Handler::Command do
     mock_api = Minitest::Mock.new
     mock_api.expect(:send_message, nil, chat_id: 123, text: 'User 123 name changed from user to New Name')
 
-    cmd = Handler::Command.new(mock_api, tguser, dbl, admin_id: tguser.id)
+    cmd = Handler::Command.new(mock_api, tguser, dbl)
     cmd.register('New Name')
 
     mock_api.verify

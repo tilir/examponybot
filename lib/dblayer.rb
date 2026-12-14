@@ -58,7 +58,7 @@ class DBLayer
   end
 
   attr_reader :users, :questions, :exams, :user_questions, :answers, :review_assignments, :reviews, :reports,
-              :deliveries, :memberships
+              :deliveries, :memberships, :telegram_exit_offsets
 
   def reload
     raise ArgumentError, 'Cannot reload an in-memory database' if in_memory_db?
@@ -116,6 +116,7 @@ class DBLayer
     @reports = DBCollections::ExamReports.new(self)
     @deliveries = DBCollections::Deliveries.new(self)
     @memberships = DBCollections::ExamMemberships.new(self)
+    @telegram_exit_offsets = DBCollections::TelegramExitOffsets.new(self)
   end
 
   def safe_sql

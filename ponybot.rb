@@ -13,6 +13,7 @@ require 'optparse'
 require 'telegram/bot'
 require_relative 'lib/handlers'
 require_relative 'lib/logged_telegram_api'
+require_relative 'lib/telegram_exit'
 
 def parse_options
   options = {}
@@ -29,7 +30,7 @@ def parse_options
       options[:dbname] = v
     end
 
-    opts.on('--admin-id ID', 'Telegram ID authorized to register the first instructor.') do |id|
+    opts.on('--admin-id ID', 'Create the first instructor with this Telegram ID on startup.') do |id|
       raise OptionParser::InvalidArgument, 'expected a numeric Telegram ID' unless id.match?(/\A[1-9][0-9]{0,15}\z/)
 
       options[:admin_id] = id.to_i
@@ -56,13 +57,15 @@ def main
   options = parse_options
   Logger.set_verbose options[:verbose]
   Handler.new(options[:dbname], admin_id: options[:admin_id]) do |handler|
-    unless options[:admin_id] || handler.dbl.users.administrator?
+    unless handler.dbl.users.administrator?
       abort 'Specify --admin-id ID to initialize the instructor for this database'
     end
 
     finish = false
     Telegram::Bot::Client.run(options[:token]) do |bot|
       api = LoggedTelegramApi.new(bot.api)
+      shutdown = TelegramExit.new(bot, handler.dbl.telegram_exit_offsets, options[:token])
+      shutdown.resume
       loop do
         begin
           bot.listen do |event|
@@ -70,16 +73,23 @@ def main
 
             begin
               finish = handler.process_message(api, event)
-              break if finish
+              if finish
+                shutdown.remember
+                api.send_message(chat_id: event.from.id, text: 'Bot is shutting down.')
+              end
             rescue Telegram::Bot::Exceptions::ResponseError => e
               Logger.error("Telegram API error #{e.error_code} for user #{event.from.id}")
             rescue StandardError => e
               Logger.error("Unhandled error while processing update: #{e.class}")
               Logger.print(e.backtrace&.join("\n"))
             end
+            break if finish
           end
 
-          break if finish
+          if finish
+            shutdown.confirm
+            break
+          end
 
         rescue Faraday::SSLError,
                Faraday::ConnectionFailed,
