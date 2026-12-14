@@ -162,6 +162,7 @@ describe 'Exam workflow safeguards' do
 
     refute @handler.process_message(@api, student)
     assert_includes @api.text!, 'Unknown command /exit'
+    assert_includes command('/exit exam'), 'Usage: /exit'
     assert @handler.process_message(@api, teacher)
     command('/studentmode')
 
@@ -180,15 +181,17 @@ describe 'Exam workflow safeguards' do
   it 'shows role-specific dashboard buttons and checks permissions on callback presses' do
     @db.exams.create('practice')
     actor = PseudoTGUser.new(200, 'Student')
-    capture_buttons = lambda do |id|
+    capture_buttons = lambda do |id, action = '/exams'|
       markup = nil
-      @api.stub(:send_message, ->(**request) { markup = request.fetch(:reply_markup) }) { command('/exams', id) }
+      @api.stub(:send_message, ->(**request) { markup = request.fetch(:reply_markup) }) { command(action, id) }
       markup.fetch(:inline_keyboard).flatten
     end
 
     student_buttons = capture_buttons.call(200)
     instructor_buttons = capture_buttons.call(100)
 
+    assert_equal student_buttons, capture_buttons.call(200, '/start')
+    assert_equal instructor_buttons, capture_buttons.call(100, '/start')
     assert_equal [{ text: 'Open practice', callback_data: '/enter practice' }], student_buttons
     assert_equal [
       { text: 'Open practice', callback_data: '/enterexam practice' },
@@ -215,6 +218,7 @@ describe 'Exam workflow safeguards' do
         message: { message_id: 1, date: 0, chat: { id: actor.id, type: 'private' } }
       )
     end
+
     refute @handler.process_callback(api, callback.call('1', '/exit'))
     refute @handler.process_callback(api, callback.call('2', student_buttons.first[:callback_data]))
     assert_includes command('/join', actor.id), 'registered as regular'
@@ -320,6 +324,80 @@ describe 'Exam workflow safeguards' do
     assert_nil @db.users.find_by_telegram_id(500)
   end
 
+  it 'resumes reviewing without reopening answers or rebuilding review assignments' do
+    prepare_reviews
+    command('/startreview')
+    exam = @db.exams.find_by_name('exam')
+    student = @db.users.find_by_telegram_id(200)
+    tasks = @db.review_assignments.for_reviewer(student.id, exam_id: exam.id)
+    task = tasks.first
+    command("/review #{task.id} 10 Original feedback", 200)
+    command('/stopexam')
+
+    assert_includes command('/startexam'), 'Exam resumed in reviewing mode'
+    assert_includes command('/answer 1 Replacement', 200), 'Exam not accepting answers now'
+    assert_includes command('/startreview'), 'Exam currently not in answering mode'
+    assert_equal ['Sample answer'], @db.answers.for_user(student.id, exam_id: exam.id).map(&:text)
+    assert_equal tasks, @db.review_assignments.for_reviewer(student.id, exam_id: exam.id)
+    assert_equal 'Original feedback', @db.reviews.find_by_assignment(task.id).text
+  end
+
+  it 'allows new answers after pausing and restarting the submission phase' do
+    prepare_exam(200)
+    command('/startexam')
+    command('/answer 1 First draft', 200)
+    command('/stopexam')
+    command('/startexam')
+
+    assert_includes command('/answer 1 Revised answer', 200), 'Answer recorded'
+    assert_includes command('/lookup_answer 1', 200), 'Revised answer'
+  end
+
+  it 'delivers questions after Telegram times out confirming start or late registration' do
+    prepare_exam(200)
+    command('/enter exam', 300)
+    send_message = @api.method(:send_message)
+    flaky = lambda do |chat_id:, text:|
+      raise Faraday::TimeoutError if text.start_with?('Exam started,', 'User 300 registered')
+
+      send_message.call(chat_id: chat_id, text: text)
+    end
+
+    _, stderr = capture_io do
+      @api.stub(:send_message, flaky) do
+        assert_includes command('/startexam'), '200 : Question 1'
+        assert_includes command('/join', 300), '300 : Question 1'
+      end
+    end
+
+    exam = @db.exams.find_by_name('exam')
+
+    assert_includes stderr, 'Telegram exam notification failed (Faraday::TimeoutError)'
+    assert_equal 2, @db.user_questions.all.size
+    assert_equal 0, @db.deliveries.pending_count(exam.id, :answering)
+  end
+
+  it 'retains review state when a stopped exam is reopened from disk' do
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'exam.db')
+      DBLayer.new(path).tap do |db|
+        exam = db.exams.create('practice')
+        db.exams.set_state(exam.id, :reviewing)
+        db.exams.pause(exam.id, from: :reviewing, to: :stopped)
+        db.close
+      end
+      Handler.new(path, admin_id: 100) do |handler|
+        actor = PseudoTGUser.new(100, 'Instructor')
+        chat = PseudoChat.new(100)
+        handler.process_message(@api, PseudoMessage.new(actor, chat, '/enterexam practice'))
+        handler.process_message(@api, PseudoMessage.new(actor, chat, '/startexam'))
+
+        assert_equal :reviewing, handler.dbl.exams.find_by_name('practice').state
+        assert_includes @api.text!, 'Exam resumed in reviewing mode'
+      end
+    end
+  end
+
   it 'persists all question assignments before sending and retries only the pending message' do
     prepare_exam(200, 300)
     send_message = @api.method(:send_message)
@@ -409,12 +487,20 @@ describe 'SQLite maintenance and delivery recovery' do
       teacher = db.users.upsert(telegram_id: 100, level: :privileged, name: 'Existing teacher')
       valid = File.join(dir, 'valid.txt')
       invalid = File.join(dir, 'invalid.txt')
-      File.write(valid, "===\nOriginal question\n")
+      File.write(valid, "\n \t\n===\nOriginal question\n")
       File.write(invalid, "===\nChanged question\n===\n---\nMissing variant\n")
 
       assert_equal 1, QuestionImporter.new(filename: valid, db: db).import!
       assert_raises(ArgumentError) { QuestionImporter.new(filename: invalid, db: db).import! }
       assert_equal teacher, db.users.find_by_telegram_id(100)
+      assert_equal ['Original question'], db.questions.map(&:text)
+
+      File.write(invalid, "\nFirst question without separator\n===\nSecond question\n")
+      importer = QuestionImporter.new(filename: invalid, db: db, exam: 'truncated')
+      error = assert_raises(ArgumentError) { importer.import! }
+
+      assert_includes error.message, 'Line 2: expected === before the first question'
+      assert_nil db.exams.find_by_name('truncated')
       assert_equal ['Original question'], db.questions.map(&:text)
     ensure
       db&.close
@@ -444,6 +530,29 @@ describe 'SQLite maintenance and delivery recovery' do
     Time.stub(:now, now + 6) { assert_equal 0, queue.drain }
 
     assert_equal "200 : First\n300 : Second\n", api.text
+  ensure
+    db&.close
+  end
+
+  it 'respects rate limits reported by a confirmation before draining the queue' do
+    db = DBLayer.new(':memory:')
+    exam = db.exams.create('exam')
+    api = PseudoApi.new
+    queue = ExamDeliveries.new(db, api, exam.id, :answering)
+    queue.enqueue(200, 'Question')
+    response = Faraday::Response.new(status: 429, body: '{"error_code":429,"parameters":{"retry_after":5}}')
+    rejection = Telegram::Bot::Exceptions::ResponseError.new(response: response)
+
+    capture_io do
+      Time.stub(:now, Time.at(1_000)) do
+        assert_equal(1, queue.drain { raise rejection })
+        assert_empty api.text
+      end
+    end
+    Time.stub(:now, Time.at(1_006)) do
+      assert_equal 0, queue.drain
+      assert_includes api.text, '200 : Question'
+    end
   ensure
     db&.close
   end

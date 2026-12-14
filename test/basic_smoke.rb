@@ -13,7 +13,7 @@ require 'test_helper'
 require 'importer'
 
 # Configure once at the beginning (disable for clean test output)
-Logger.set_verbose(false)
+Logger.verbose = false
 
 describe 'Privileged User Registration' do
   before do
@@ -406,6 +406,7 @@ describe 'Smoke' do
     review_id = s1assignments[0]&.id
     event = PseudoMessage.new(@student1, @chat, "/lookup_review #{review_id}")
     @handler.process_message(@api, event)
+
     assert_includes @api.text!, "#{review_id} review not found"
 
     event = PseudoMessage.new(@student1, @chat, "/review #{review_id} 2 don't like it")

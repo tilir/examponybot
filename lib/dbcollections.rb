@@ -228,9 +228,20 @@ module DBCollections
 
     def set_state(id, state)
       @db.transaction(:immediate) do
-        @db.execute('UPDATE exams SET state = ? WHERE id = ?', ExamStates.to_i(state), id)
+        @db.execute('UPDATE exams SET state = ?, paused_state = NULL WHERE id = ?', ExamStates.to_i(state), id)
         find_by_id(id)
       end
+    end
+
+    def pause(id, from:, to:)
+      @db.get_first_value(<<~SQL, ExamStates.to_i(to), id, ExamStates.to_i(from))
+        UPDATE exams SET paused_state = state, state = ? WHERE id = ? AND state = ? RETURNING id
+      SQL
+    end
+
+    def paused_state(id)
+      code = @db.get_first_value('SELECT paused_state FROM exams WHERE id = ?', id)
+      ExamStates.to_sym(code) if code
     end
 
     def freeze_questions(id, count)
@@ -510,6 +521,12 @@ module DBCollections
 
     def defer(id, until_time)
       @db.execute('UPDATE deliveries SET retry_after = ? WHERE id = ?', until_time, id)
+    end
+
+    def defer_pending(exam_id, stage, until_time)
+      @db.execute(<<~SQL, until_time, exam_id, ExamStates.to_i(stage))
+        UPDATE deliveries SET retry_after = MAX(retry_after, ?) WHERE exam = ? AND stage = ? AND sent = 0
+      SQL
     end
 
     def reset(exam_id, stage)

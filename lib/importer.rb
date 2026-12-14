@@ -31,7 +31,10 @@ class QuestionImporter
   private
 
   def parse_file
-    groups = File.read(@filename).split(/^[ \t]*===[ \t]*\r?$/, -1).drop(1)
+    preamble, *groups = File.read(@filename).split(/^[ \t]*===[ \t]*\r?$/, -1)
+    invalid_line = preamble.to_s.lines.find_index { |line| !line.strip.empty? }
+    raise ArgumentError, "Line #{invalid_line + 1}: expected === before the first question" if invalid_line
+
     questions = groups.map { |group| group.strip.split(/^[ \t]*---[ \t]*\r?$/, -1).map(&:strip) }
     validate_questions(questions)
     questions

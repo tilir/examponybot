@@ -74,6 +74,7 @@ module Schema
       else
         create_schema(db)
       end
+      add_paused_state(db)
     end
     db.execute('PRAGMA foreign_keys = ON')
   end
@@ -82,6 +83,12 @@ module Schema
     return if db.execute('PRAGMA foreign_key_check').empty?
 
     raise DBLayerError, 'Legacy database contains invalid foreign keys'
+  end
+
+  def add_paused_state(db)
+    return if db.execute('PRAGMA table_info(exams)').any? { |column| column[1] == 'paused_state' }
+
+    db.execute('ALTER TABLE exams ADD COLUMN paused_state INTEGER')
   end
 
   def create_schema(db)
@@ -97,7 +104,8 @@ module Schema
       id INTEGER PRIMARY KEY,
       state INTEGER NOT NULL,
       name TEXT NOT NULL COLLATE NOCASE UNIQUE,
-      type TEXT NOT NULL DEFAULT 'peer_review'
+      type TEXT NOT NULL DEFAULT 'peer_review',
+      paused_state INTEGER
     );
 
     CREATE TABLE IF NOT EXISTS questions (

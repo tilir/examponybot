@@ -3,7 +3,7 @@ plugins:
   - rubocop-rake
 
 AllCops:
-  TargetRubyVersion: 3.0
+  TargetRubyVersion: 3.2
   NewCops: enable
   DisplayCopNames: true
   Exclude:
@@ -20,9 +20,39 @@ Rake:
 
 Metrics/BlockLength:
   Max: 300
+  AllowedMethods:
+    - describe
   Exclude:
     - '**/*_test.rb'
     - '**/*_smoke.rb'
+
+Metrics/MethodLength:
+  Max: 20
+  CountAsOne: [array, hash, heredoc]
+
+Metrics/AbcSize:
+  Max: 24
+  CountRepeatedAttributes: false
+
+Metrics/ClassLength:
+  Max: 165
+  CountAsOne: [array, hash, heredoc]
+
+Metrics/ModuleLength:
+  Max: 125
+  CountAsOne: [array, hash, heredoc]
+
+Metrics/CyclomaticComplexity:
+  Max: 9
+
+Metrics/PerceivedComplexity:
+  Max: 9
+
+Style/OneClassPerFile:
+  Exclude:
+    - 'lib/pseudoapi.rb' # Shared Telegram test doubles.
+    - 'lib/schema.rb' # Schema and its exception.
+    - 'test/test_helper.rb' # Includes the shared fixture helpers in Minitest.
 
 Style/Documentation:
   Enabled: false

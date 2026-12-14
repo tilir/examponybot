@@ -35,6 +35,7 @@ end
 
 # to run like:
 # > bundle exec rake group['Smoke']
+desc 'Run the tests matching a Minitest group name'
 task :group, [:group_name] do |_t, args|
   require 'find'
 
@@ -72,7 +73,6 @@ end
 
 RuboCop::RakeTask.new(:lint) do |task|
   task.options = ['--display-cop-names', '--extra-details']
-  task.fail_on_error = false
 end
 
 RuboCop::RakeTask.new(:lint_fix) do |task|

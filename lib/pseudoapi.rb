@@ -10,7 +10,7 @@
 require_relative 'logger'
 
 # Configure once at the beginning (disable for clean test output)
-Logger.set_verbose(false)
+Logger.verbose = false
 
 class PseudoApi
   attr_reader :text

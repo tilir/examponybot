@@ -8,14 +8,12 @@
 #------------------------------------------------------------------------------
 
 class Logger
-  @@verbose = false
-
-  def self.set_verbose(value)
-    @@verbose = !!value
+  def self.verbose=(value)
+    @verbose = !!value
   end
 
   def self.verbose?
-    @@verbose
+    !!@verbose
   end
 
   def self.print(message)
@@ -27,6 +25,6 @@ class Logger
   end
 
   def self.error(message)
-    $stderr.puts(message)
+    warn(message)
   end
 end

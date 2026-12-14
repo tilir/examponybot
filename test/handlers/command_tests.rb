@@ -10,17 +10,16 @@
 require 'minitest/autorun'
 require 'minitest/spec'
 require 'minitest/mock'
-require 'ostruct'
 require 'handlers'
 require 'pseudoapi'
 
 # Configure once at the beginning (disable for clean test output)
-Logger.set_verbose(false)
+Logger.verbose = false
 
 describe Handler::Command do
   let(:dbname) { ':memory:' }
   let(:dbl) { DBLayer.new(dbname) }
-  let(:tguser) { OpenStruct.new(id: 123, username: 'testuser') }
+  let(:tguser) { PseudoTGUser.new(123, 'testuser') }
 
   before do
     dbl.clear_all! if dbl.respond_to?(:clear_all!)
@@ -50,7 +49,7 @@ describe Handler::Command do
     dbl.exams.create('exam')
     mock_api = Minitest::Mock.new
 
-    tguser2 = OpenStruct.new(id: 456, username: 'second')
+    tguser2 = PseudoTGUser.new(456, 'second')
 
     mock_api.expect(:send_message, nil) do |h|
       h[:chat_id] == tguser2.id && h[:text].include?('XXX')
@@ -81,7 +80,7 @@ describe Handler::Command do
 
   it 'uses userid as fallback name' do
     dbl.users.bootstrap_administrator(tguser.id)
-    tguser_no_username = OpenStruct.new(id: 123, username: nil)
+    tguser_no_username = PseudoTGUser.new(123, nil)
     mock_api = Minitest::Mock.new
     mock_api.expect(:send_message, nil) do |h|
       h[:chat_id] == 123 && h[:text].include?('123')
@@ -111,6 +110,7 @@ describe Handler::Command do
     cmd.register('New Name')
 
     mock_api.verify
+
     assert_equal 'New Name', dbl.users.find_by_telegram_id(123).username
     assert_equal [assignment], dbl.user_questions.all
   end

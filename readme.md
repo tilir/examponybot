@@ -68,11 +68,11 @@ reopened without `--admin-id`.
 
 ## Open an exam in Telegram
 
-In a private chat, send `/exams` to open the dashboard. The dashboard lists
-exams and provides a button to open each one. The instructor dashboard also
-has buttons for adding and deleting exams, reloading the database, and
-shutting down the bot. The reload and shutdown commands are `/reload` and
-`/exit`.
+In a private chat, send `/start` or `/exams` to open the dashboard. The
+dashboard lists exams and provides a button to open each one. The instructor
+dashboard also has buttons for adding and deleting exams, reloading the
+database, and shutting down the bot. The reload and shutdown commands are
+`/reload` and `/exit`.
 
 Instructors can open an exam with `/enterexam <name>`. Students can use
 `/enter <name>`. Once inside, commands use the selected exam and `/help` lists
@@ -107,7 +107,8 @@ User accounts and other exams remain available.
 
 `ponymaker.rb` imports questions into SQLite offline. Start each question
 with a line containing `===` and separate its variants with lines containing
-`---`. A variant can span multiple lines. See the [example question
+`---`. Blank lines may precede the first delimiter. A variant can span
+multiple lines. See the [example question
 file](test/example_exam.txt).
 
 ```bash
@@ -138,7 +139,9 @@ bank in one transaction and preserves existing users and question IDs.
    averages and rounds the review scores for each answer, divides their sum
    by the number of questions, and rounds the result. Unanswered questions
    and answers with no reviews contribute zero points.
-5. **Stop.** The instructor sends `/stopexam`. Use `/leaveexam` to switch to
+5. **Stop.** The instructor sends `/stopexam`. Use `/startexam` to resume.
+   An exam stopped during review or grading returns to that phase with its
+   assignments and delivery queue intact. Use `/leaveexam` to switch to
    another exam.
 
 The bot saves assignments and queues messages in SQLite before sending them.
@@ -201,7 +204,7 @@ imported bank without an exam becomes a draft with code `exam`.
 ## Tests
 
 The tests use a stand-in for the Telegram API and run without a bot token.
-[GitHub Actions](.github/workflows/test.yml) runs the full suite on Ruby 3.3
+[GitHub Actions](.github/workflows/test.yml) runs the full suite and RuboCop on Ruby 3.3
 on pushes to `master` and pull requests targeting `master`. You can also run
 the workflow manually from the Actions tab.
 

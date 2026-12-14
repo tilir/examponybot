@@ -41,7 +41,8 @@ describe 'Question assignments and answers' do
 
   it 'keeps the first assignment when asked to assign another variant of the same question' do
     first = assign_question
-    other_variant = @db.questions.upsert(exam_id: @exam.id, number: @question.number, variant: 2, text: 'Another variant')
+    other_variant = @db.questions.upsert(exam_id: @exam.id, number: @question.number, variant: 2,
+                                         text: 'Another variant')
     second = @db.user_questions.assign(exam_id: @exam.id, user_id: @user.id, question_id: other_variant.id)
 
     assert_equal first, second

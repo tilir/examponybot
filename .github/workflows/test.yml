@@ -30,3 +30,6 @@ jobs:
       - name: Run tests
         run: bundle exec rake test TESTOPTS="-v"
 
+      - name: Run RuboCop
+        run: bundle exec rake lint
+

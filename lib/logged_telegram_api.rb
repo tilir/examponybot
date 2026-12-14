@@ -43,8 +43,8 @@ class LoggedTelegramApi
 
   private
 
-  def log_send(chat_id, description, &request)
-    response = send_with_handshake_retry(chat_id, &request)
+  def log_send(chat_id, description, &)
+    response = send_with_handshake_retry(chat_id, &)
   rescue Faraday::SSLError => e
     Logger.error("Telegram send failed for chat #{chat_id}: #{e.class} - #{e.message}")
     nil

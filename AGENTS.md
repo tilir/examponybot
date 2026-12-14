@@ -4,10 +4,17 @@ ExamPonyBot is a Ruby Telegram bot for exams with multiple independent exams
 per SQLite database. See [the README](readme.md) for setup and the instructor
 and student workflows.
 
+## Local review notes
+
+Keep `review.md` and other local review reports out of Git commits. Use them
+to guide fixes and commit the resulting code, tests, and project documentation.
+
 ## Code map
 
 - `ponybot.rb` starts the Telegram client. `lib/handlers.rb` handles commands
   and exam workflows. Each role declares an explicit list of Telegram commands.
+  `lib/exam_phase_commands.rb` handles instructor phase changes and
+  `lib/instructor_reports.rb` formats reports on submissions and reviews.
 - `ponymaker.rb` imports questions offline through `lib/importer.rb`. Both
   the importer and `/addquestion` use the question collection.
 - `lib/dblayer.rb` owns the SQLite connection and transactions.
@@ -26,7 +33,7 @@ and student workflows.
 ## Development and verification
 
 The Gemfile requires Ruby 3.2 or newer and pins Minitest to 6.1.0.
-GitHub Actions uses Ruby 3.3.
+GitHub Actions runs the tests and RuboCop on Ruby 3.3.
 
 ```bash
 bundle install
@@ -34,6 +41,9 @@ bundle exec rake test TESTOPTS="-v"
 bundle exec rake 'group[Smoke]'
 bundle exec rake lint
 ```
+
+Run `bundle exec rake lint` before finishing Ruby changes. RuboCop must pass
+without offenses. Run the tests after applying lint fixes.
 
 The full suite reads its file list from `Rakefile`. Add new test files to
 that list so CI runs them. `test/basic_smoke.rb` covers the exam from question
