@@ -25,10 +25,12 @@ describe LoggedTelegramApi do
     student = PseudoTGUser.new(200, 'Student')
     chat = PseudoChat.new(1)
 
+    handler.dbl.exams.create('exam')
     stdout, stderr = capture_io do
+      handler.process_message(api, PseudoMessage.new(teacher, chat, '/enterexam exam'))
       handler.process_message(api, PseudoMessage.new(teacher, chat, '/register'))
-      handler.process_message(api, PseudoMessage.new(teacher, chat, '/addexam'))
       handler.process_message(api, PseudoMessage.new(teacher, chat, '/addquestion 1 1 Explain binary search.'))
+      handler.process_message(api, PseudoMessage.new(student, chat, '/enter exam'))
       handler.process_message(api, PseudoMessage.new(student, chat, '/register'))
       handler.process_message(api, PseudoMessage.new(teacher, chat, '/startexam'))
     end
@@ -107,11 +109,12 @@ describe LoggedTelegramApi do
     api = LoggedTelegramApi.new(telegram)
     teacher = PseudoTGUser.new(100, 'Teacher')
     chat = PseudoChat.new(1)
-    handler.process_message(telegram, PseudoMessage.new(teacher, chat, '/register'))
-    handler.process_message(telegram, PseudoMessage.new(teacher, chat, '/addexam'))
+    handler.dbl.exams.create('exam')
+    handler.process_message(telegram, PseudoMessage.new(teacher, chat, '/enterexam exam'))
     handler.process_message(telegram, PseudoMessage.new(teacher, chat, '/addquestion 1 1 Explain binary search.'))
     [200, 300].each do |id|
       student = PseudoTGUser.new(id, "Student#{id}")
+      handler.process_message(telegram, PseudoMessage.new(student, chat, '/enter exam'))
       handler.process_message(telegram, PseudoMessage.new(student, chat, '/register'))
     end
 

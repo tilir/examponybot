@@ -63,28 +63,45 @@ up to twice. Persistent TLS failures are logged and processing continues.
 Use `--verbose` to also see incoming commands and diagnostics.
 
 On startup, the bot grants instructor privileges to `--admin-id` if the
-database has no instructor. Open a private chat and use `/help` to see the
-instructor commands immediately. Use `/register First Last` to set a display
-name. A database with an existing instructor can be reopened without
-`--admin-id`. Create an exam and add its questions before inviting students.
+database has no instructor. A database with an existing instructor can be
+reopened without `--admin-id`.
+
+## Open an exam in Telegram
+
+In a private chat, send `/exams` to open the dashboard. The dashboard lists
+exams and provides a button to open each one. The instructor dashboard also
+has buttons for adding and deleting exams, reloading the database, and
+shutting down the bot. The reload and shutdown commands are `/reload` and
+`/exit`.
+
+Instructors can open an exam with `/enterexam <name>`. Students can use
+`/enter <name>`. Once inside, commands use the selected exam and `/help` lists
+the available actions. Instructors can use `/help` and `/exit` both on the
+dashboard and inside an exam. Use `/leaveexam` to return to the dashboard.
+Exam selection is per Telegram account and resets when the bot restarts.
 
 ## Create an exam and add questions
 
-Give each exam a short code. Use it in instructor and student commands
-to identify the exam.
+Create an exam from the instructor dashboard with `/addexam <name> [type]`.
+The bot shows a button to open the new exam and edit its question bank.
 
 ```text
-/addexam cpp-winter peer_review
-/addquestion cpp-winter 1 1 Explain how binary search works.
-/addquestion cpp-winter 1 2 Explain how linear search works.
-/addquestion cpp-winter 2 1 What is the time complexity of inserting at the start of an array?
-/addquestion cpp-winter 2 2 What is the time complexity of inserting at the start of a linked list?
+/addexam cpp-winter
+/enterexam cpp-winter
+/addquestion 1 1 Explain how binary search works.
+/addquestion 1 2 Explain how linear search works.
+/addquestion 2 1 What is the time complexity of inserting at the start of an array?
+/addquestion 2 2 What is the time complexity of inserting at the start of a linked list?
 ```
 
 `peer_review` is the default type. Number questions and variants consecutively,
 starting at 1. Each question must have the same number of variants. Reusing the
 same question and variant numbers updates that exam's text before it starts.
-The first successful `/startexam cpp-winter` validates and freezes its bank.
+The first successful `/startexam` validates and freezes its bank.
+
+Use `/deleteexam <name> --confirm` from the instructor dashboard to permanently
+delete an exam, including its questions, enrollment, answers, and reviews.
+User accounts and other exams remain available.
 
 ### Import questions from a file
 
@@ -102,64 +119,77 @@ bank in one transaction and preserves existing users and question IDs.
 
 ## Run a peer-reviewed exam
 
-1. **Register.** Use `/exams` to see exam codes, types, phases, and registrations.
-   Send `/join cpp-winter` to register. Any Telegram account can join while that
-   exam is accepting registrations. Joining one exam leaves enrollment in other
-   exams independent. Use `/register First Last` to update your display name.
-2. **Submit.** The instructor sends `/startexam cpp-winter`. The bot sends
-   question variants to the students enrolled in that exam. A student submits
-   an answer with `/answer cpp-winter 1 Answer text`. Submitting again replaces
-   their answer to that question. Students can still join during this phase.
-3. **Review.** The instructor sends `/startreview cpp-winter`. This closes
-   registration and submissions for that exam. At least three students must
-   have submitted answers so each can be assigned two distinct peers. A
-   student submits a review with `/review 7 8 Explanation of the grade`.
-   Assignment ID `7` already identifies the exam. Grades range from 1 to 10.
-4. **Grade.** The instructor sends `/setgrades cpp-winter`. Students who
-   submitted all their assigned reviews receive feedback and a preliminary
-   grade. The bot averages and rounds the review scores for each answer,
-   divides their sum by the number of questions, and rounds the result.
-   Unanswered questions and answers with no reviews contribute zero points.
-5. **Stop.** The instructor sends `/stopexam cpp-winter`. To run another exam,
-   create it under another code in the same database.
+1. **Register.** Students open the exam from the dashboard and send `/join`.
+   Any Telegram account can join while the exam accepts registrations. Use
+   `/join First Last` to supply a display name or `/register First Last` to
+   register or update it. Instructors can use `/register First Last` to set
+   their own display name from inside an exam.
+2. **Submit.** The instructor sends `/startexam`. The bot sends question
+   variants to enrolled students. Students send `/answer 1 Answer text` from
+   inside that exam. Submitting again replaces the answer to that question.
+   Students can still join during this phase.
+3. **Review.** The instructor sends `/startreview`. This closes registration
+   and submissions for that exam. At least three students must have submitted
+   answers so each can be assigned two distinct peers. A student submits a
+   review with `/review 7 8 Explanation of the grade` from the same exam.
+   Grades range from 1 to 10.
+4. **Grade.** The instructor sends `/setgrades`. Students who submitted all
+   their assigned reviews receive feedback and a preliminary grade. The bot
+   averages and rounds the review scores for each answer, divides their sum
+   by the number of questions, and rounds the result. Unanswered questions
+   and answers with no reviews contribute zero points.
+5. **Stop.** The instructor sends `/stopexam`. Use `/leaveexam` to switch to
+   another exam.
 
 The bot saves assignments and queues messages in SQLite before sending them.
-`/retrydeliveries cpp-winter` resumes pending messages for that exam's current
+`/retrydeliveries` resumes pending messages for the selected exam's current
 stage. If the bot stops after Telegram accepts a message but before SQLite
 records the acknowledgement, retrying may deliver it again. The instructor can
-explicitly advance past pending deliveries with `/startreview cpp-winter force`
-or `/setgrades cpp-winter force`.
+explicitly advance past pending deliveries with `/startreview force` or
+`/setgrades force`.
 
-### Additional commands
+### Additional commands inside an exam
 
 | Command | What it does |
 | --- | --- |
-| `/lookup_question cpp-winter 1` | Shows your assigned variant of question 1 |
-| `/lookup_answer cpp-winter 1` | Shows your saved answer while the exam accepts submissions |
+| `/lookup_question 1` | Shows your assigned variant of question 1 |
+| `/lookup_answer 1` | Shows your saved answer while the exam accepts submissions |
 | `/lookup_review 7` | Shows your submitted review for assignment 7 |
 
 The following commands require instructor privileges.
 
 | Command | What it does |
 | --- | --- |
-| `/users` | Lists registered accounts and their Telegram IDs |
-| `/questions cpp-winter` | Lists the exam's questions and variants |
-| `/resendquestions cpp-winter ID` | Resends a student's assigned variants. An exact registered name also works |
-| `/answerstat cpp-winter`, `/reviewstat cpp-winter` | Show statistics for the exam |
-| `/answersof cpp-winter ID` | Shows a student's answers for the exam |
-| `/reviewsof cpp-winter ID` | Shows the reviews a student wrote for the exam |
-| `/reviewsfor cpp-winter ID` | Shows the reviews a student received for the exam |
+| `/users` | Lists this exam's participants and their Telegram IDs |
+| `/questions` | Lists every question and variant in the exam bank |
+| `/questionsof ID` | Shows a student's assigned variants to the instructor |
+| `/resendquestions ID` | Resends a student's assigned variants to that student |
+| `/answerstat`, `/reviewstat` | Show statistics for the exam |
+| `/answersof ID` | Shows a student's answers for the exam |
+| `/reviewsof ID` | Shows the reviews a student wrote for the exam |
+| `/reviewsfor ID` | Shows the reviews a student received for the exam |
 | `/dumpdb` | Sends a text dump of the entire database |
-| `/reload` | Reopens the database file |
-| `/exit` | Confirms shutdown in the instructor's private chat and stops the bot process |
+| `/studentmode` | Switches the current instructor account to student commands |
 
 On shutdown, the bot acknowledges `/exit` to Telegram. If the acknowledgement
 fails, the next start resumes polling past that command. Later updates remain
 in Telegram's queue.
 
-Use the numeric Telegram ID from `/users` if several students in an exam
-share a display name. Changing names preserves existing memberships and
-assigned variants.
+`/questionsof` and `/resendquestions` accept an exact registered name or the
+numeric Telegram ID from `/users`. Use the ID if several students share a
+display name. Changing names preserves existing memberships and variants.
+
+### Test with the instructor account
+
+Open a practice exam as an instructor, then use `/studentmode` and `/join`
+from the same Telegram account. Use `/adminmode` to return to the exam you
+were managing and start it. Switch back to student mode to look up questions
+and submit answers.
+
+The mode resets when the bot restarts. Enrollment, answers, and reviews are
+saved under the same account and count toward the exam's results. With one
+account you can test question delivery and submissions. Peer review requires
+at least three students who submitted answers.
 
 ### Upgrade a single-exam database
 
@@ -167,11 +197,6 @@ The bot migrates a single-exam database when it opens it. It keeps existing
 exam, question, assignment, answer, and review IDs. Already registered students
 are enrolled in the migrated exam, which becomes type `peer_review`. An
 imported bank without an exam becomes a draft with code `exam`.
-
-When the database contains only one exam, the exam code can be omitted from
-commands such as `/startexam` and `/answer 1 ...`. In that setup, legacy
-`/register [name]` also enrolls students. With multiple exams, use `/join`
-and include the exam code in commands that act on an exam.
 
 ## Tests
 

@@ -63,16 +63,24 @@ def main
 
     finish = false
     Telegram::Bot::Client.run(options[:token]) do |bot|
+      bot.options[:allowed_updates] = %w[message callback_query]
       api = LoggedTelegramApi.new(bot.api)
       shutdown = TelegramExit.new(bot, handler.dbl.telegram_exit_offsets, options[:token])
       shutdown.resume
       loop do
         begin
           bot.listen do |event|
-            next unless event.is_a?(Telegram::Bot::Types::Message) && event.from && event.chat.type == 'private'
-
             begin
-              finish = handler.process_message(api, event)
+              case event
+              when Telegram::Bot::Types::Message
+                next unless event.from && event.chat.type == 'private'
+
+                finish = handler.process_message(api, event)
+              when Telegram::Bot::Types::CallbackQuery
+                finish = handler.process_callback(api, event)
+              else
+                next
+              end
               if finish
                 shutdown.remember
                 api.send_message(chat_id: event.from.id, text: 'Bot is shutting down.')

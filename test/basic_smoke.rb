@@ -29,7 +29,7 @@ describe 'Privileged User Registration' do
 
     assert_predicate dbuser, :privileged?
 
-    help = PseudoMessage.new(@prepod, @chat, '/help')
+    help = PseudoMessage.new(@prepod, @chat, '/exams')
     @handler.process_message(@api, help)
 
     assert_includes @api.text!, '/exit'
@@ -39,7 +39,6 @@ end
 describe 'Smoke' do
   before do
     setup_test_env
-    register_privuser
   end
 
   after do
@@ -47,28 +46,10 @@ describe 'Smoke' do
   end
 
   it 'passes workflow successfully' do
-    # initially reset state
+    exam = @dbl.exams.create('exam')
+    @handler.process_message(@api, PseudoMessage.new(@prepod, @chat, '/enterexam exam'))
+    register_privuser
     @api.text!
-
-    event = PseudoMessage.new(@prepod, @chat, '/answerstat')
-    @handler.process_message(@api, event)
-
-    assert_includes @api.text!, 'ANSWERS'
-
-    # Try to stop before exists
-    event = PseudoMessage.new(@prepod, @chat, '/stopexam')
-    @handler.process_message(@api, event)
-
-    assert_includes @api.text!, 'No exam to stop'
-
-    # Test exam creation
-    exam_msg = PseudoMessage.new(@prepod, @chat, '/addexam exam')
-    @handler.process_message(@api, exam_msg)
-
-    assert_includes @api.text!, 'Exam added'
-    refute_empty @dbl.exams, 'Exam should be created in database'
-
-    exam = @dbl.exams.find_by_name('exam')
 
     # import exam
     exam_path = File.expand_path('example_exam.txt', __dir__)
@@ -105,6 +86,7 @@ describe 'Smoke' do
     end
 
     # register regular student
+    @handler.process_message(@api, PseudoMessage.new(@student1, @chat, '/enter exam'))
     event = PseudoMessage.new(@student1, @chat, '/register')
     @handler.process_message(@api, event)
 
@@ -132,7 +114,7 @@ describe 'Smoke' do
 
     refute_includes response, 'startexam'
     refute_includes response, 'lookup_question'
-    assert_includes response, 'register'
+    assert_includes response, '/enter <name>'
 
     # register one more time
     event = PseudoMessage.new(@student1, @chat, '/register')
@@ -141,6 +123,7 @@ describe 'Smoke' do
     assert_includes @api.text!, 'already registered as student1'
 
     # register one more
+    @handler.process_message(@api, PseudoMessage.new(@student2, @chat, '/enter exam'))
     event = PseudoMessage.new(@student2, @chat, '/register')
     @handler.process_message(@api, event)
 
@@ -196,6 +179,7 @@ describe 'Smoke' do
     assert_equal 6, @dbl.user_questions.all.size
 
     # Late register (when exam started) will also get their assignments
+    @handler.process_message(@api, PseudoMessage.new(@student3, @chat, '/enter exam'))
     event = PseudoMessage.new(@student3, @chat, '/register')
     @handler.process_message(@api, event)
     response = @api.text!
@@ -210,6 +194,7 @@ describe 'Smoke' do
     end
 
     # student4 last to register and no answers
+    @handler.process_message(@api, PseudoMessage.new(@student4, @chat, '/enter exam'))
     event = PseudoMessage.new(@student4, @chat, '/register')
     @handler.process_message(@api, event)
     response = @api.text!
@@ -527,6 +512,7 @@ describe 'Smoke' do
     end
 
     # uberrazdolb tries to register
+    @handler.process_message(@api, PseudoMessage.new(@student5, @chat, '/enter exam'))
     event = PseudoMessage.new(@student5, @chat, '/register')
     @handler.process_message(@api, event)
     response = @api.text!

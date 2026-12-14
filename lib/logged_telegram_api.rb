@@ -37,6 +37,10 @@ class LoggedTelegramApi
     end
   end
 
+  def answer_callback_query(callback_query_id:)
+    @api.answer_callback_query(callback_query_id: callback_query_id)
+  end
+
   private
 
   def log_send(chat_id, description, &request)

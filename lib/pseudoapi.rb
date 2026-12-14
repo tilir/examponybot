@@ -23,10 +23,10 @@ class PseudoApi
     @text.tap { @text = String.new }
   end
 
-  def send_message(chat_id:, text:)
+  def send_message(chat_id:, text:, **options)
     @text << "#{chat_id} : #{text}\n"
     Logger.print @text
-    { chat_id: chat_id, text: text }
+    { chat_id: chat_id, text: text, **options }
   end
 end
 

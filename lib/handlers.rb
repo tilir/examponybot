@@ -14,8 +14,11 @@ require_relative 'exam_deliveries'
 class Handler
   attr_accessor :dbl # test purposes only
 
+  Session = Struct.new(:exam_name, :instructor_exam_name, :student_mode)
+
   def initialize(dbname, admin_id: nil)
     @dbl = DBLayer.new(dbname)
+    @sessions = {}
     @dbl.users.bootstrap_administrator(admin_id) if admin_id
     return unless block_given?
 
@@ -27,12 +30,12 @@ class Handler
   end
 
   class Command
-    COMMANDS = %w[help register exams join].freeze
-
-    def initialize(api, tguser, dbl)
+    def initialize(api, tguser, dbl, session: nil, sessions: {})
       @api = api
       @tguser = tguser
       @dbl = dbl
+      @session = session
+      @sessions = sessions
     end
 
     def try_call(meth, *args)
@@ -49,66 +52,37 @@ class Handler
     end
 
     def register(name = '')
+      return reply('An instructor has not been configured yet') unless @dbl.users.administrator?
+
+      user = @dbl.users.find_by_telegram_id(@tguser.id)
       name = determine_name(name)
-      return reply('An instructor has not been configured yet') unless @dbl.users.administrator?
+      return update_existing_user(user, name) if user&.privileged? && !student_mode?
 
-      user = @dbl.users.find_by_telegram_id(@tguser.id)
-      return update_existing_user(user, name) if user&.privileged?
-
-      all_exams = @dbl.exams.all
-      return reply('No exam to register') if all_exams.empty?
-      return enroll(all_exams.first, name) if all_exams.one?
-
-      if user&.regular?
-        update_existing_user(user, name)
-      else
-        @dbl.users.upsert(telegram_id: @tguser.id, level: :regular, name: name)
-        log_registration(@tguser.id, name, 'regular')
-      end
-      reply('Use /exams to see exam codes and /join <exam code> to register for one.')
+      exam, = exam_context
+      enroll(exam, name) if exam
     end
 
-    def exams
-      user = @dbl.users.find_by_telegram_id(@tguser.id)
-      joined = user ? @dbl.memberships.exams_for(user.id) : []
-      available = @dbl.exams.all
-      return reply('No exams yet') if available.empty?
-
-      reply(available.map do |exam|
-        details = registration_open?(exam) ? 'registration open' : 'registration closed'
-        details += ', joined' if joined.include?(exam.id)
-        "#{exam.name} | #{exam.type} | #{exam.state} | #{details}"
-      end.join("\n"))
-    end
-
-    def join(rest = '')
-      return reply('An instructor has not been configured yet') unless @dbl.users.administrator?
-      return reply('Instructors cannot enroll as students') if @dbl.users.find_by_telegram_id(@tguser.id)&.privileged?
-
-      code, name = rest.strip.split(/\s+/, 2)
-      return reply('Usage: /join <exam code> [name]') unless code
-
-      exam = @dbl.exams.find_by_name(code)
-      return reply("Unknown exam #{code.inspect}. Use /exams to list exam codes.") unless exam
-
-      enroll(exam, name, preserve_name: name.nil?)
+    def leaveexam
+      @session.exam_name = nil
+      self.class::DASHBOARD.new(@api, @tguser, @dbl, session: @session).exams
     end
 
     def help
       @api.send_message(chat_id: @tguser.id, text: help_text)
     end
 
+    def exit
+      true
+    end
+
     private
 
-    def exam_context(rest = '', missing: 'No exam')
-      code, arguments = rest.strip.split(/\s+/, 2)
-      explicit = @dbl.exams.find_by_name(code) if code
-      return [explicit, arguments.to_s] if explicit
+    def exam_context(rest = '')
+      exam = @dbl.exams.find_by_name(@session.exam_name)
+      return [exam, rest.strip] if exam
 
-      available = @dbl.exams.all
-      return [available.first, rest.strip] if available.one?
-
-      reply(available.empty? ? missing : 'Specify an exam code from /exams')
+      @session.exam_name = nil
+      reply('The selected exam is no longer available. Use /exams to list exams.')
       nil
     end
 
@@ -116,8 +90,14 @@ class Handler
       exam.workflow.allows?(exam.state, :join) && !@dbl.exams.registration_closed?(exam.id)
     end
 
+    def student_mode?
+      @session&.student_mode
+    end
+
     def enroll(exam, name, preserve_name: false)
       user = @dbl.users.find_by_telegram_id(@tguser.id)
+      return reply('Use /studentmode to enroll as a student') if user&.privileged? && !student_mode?
+
       name = preserve_name && user ? user.username : determine_name(name.to_s)
       return reply('Exam not accepting registers now: review has started') unless registration_open?(exam)
 
@@ -129,7 +109,8 @@ class Handler
         user = @dbl.users.find_by_telegram_id(@tguser.id)
         next :existing if user && @dbl.memberships.member?(exam.id, user.id)
 
-        user = @dbl.users.upsert(telegram_id: @tguser.id, level: :regular, name: name) unless user&.regular?
+        user = nil if user&.nonexistent?
+        user ||= @dbl.users.upsert(telegram_id: @tguser.id, level: :regular, name: name)
         @dbl.memberships.join(exam.id, user.id)
         assign_questions(user, exam, queue) if exam.workflow.allows?(exam.state, :receive_questions)
         user
@@ -137,8 +118,12 @@ class Handler
       return reply('Registration changed. Check the exam status and try again.') unless result
       return update_existing_user(user, name) if result == :existing
 
-      log_registration(@tguser.id, result.username, 'regular')
-      reply("Joined exam #{exam.name}") if exam_label(exam)
+      if student_mode?
+        reply("Joined exam #{exam.name} in student mode")
+      else
+        log_registration(@tguser.id, result.username, 'regular')
+        reply("Joined exam #{exam.name}") if exam_label(exam)
+      end
       queue.drain(chat_id: @tguser.id) if exam.workflow.allows?(exam.state, :receive_questions)
     end
 
@@ -249,28 +234,175 @@ class Handler
 
   end
 
+  class Dashboard < Command
+    EXAMS_PER_MESSAGE = 25
+
+    def exams
+      available = @dbl.exams.all
+      user = @dbl.users.find_by_telegram_id(@tguser.id)
+      joined = user ? @dbl.memberships.exams_for(user.id) : []
+      return send_page([empty_dashboard], action_buttons) if available.empty?
+
+      available.each_slice(EXAMS_PER_MESSAGE) do |exams|
+        descriptions = exams.map { |exam| describe_exam(exam, joined) }
+        buttons = exams.filter_map { |exam| exam_button(exam) }.map { |button| [button] }
+        send_page(descriptions, buttons + action_buttons)
+      end
+    end
+
+    private
+
+    def describe_exam(exam, joined)
+      details = registration_open?(exam) ? 'registration open' : 'registration closed'
+      details += ', joined' if joined.include?(exam.id)
+      "#{exam.name} | #{exam.type} | #{exam.state} | #{details}"
+    end
+
+    def exam_button(exam)
+      data = "/#{self.class::ENTER_COMMAND} #{exam.name}"
+      { text: "Open #{exam.name}", callback_data: data } if data.bytesize <= 64
+    end
+
+    def send_page(descriptions, buttons)
+      text = ([help_text, ''] + descriptions).join("\n")
+      return reply(text) if buttons.empty?
+
+      @api.send_message(chat_id: @tguser.id, text: text, reply_markup: { inline_keyboard: buttons })
+    end
+
+    def enter_exam(name)
+      name = name.strip
+      return exams if name.empty?
+
+      exam = @dbl.exams.find_by_name(name)
+      return reply("Unknown exam #{name.inspect}. Use /exams to list exam codes.") unless exam
+
+      @session.exam_name = exam.name
+      reply("Entered exam #{exam.name}. Use /help for commands or /leaveexam to return to the dashboard.")
+    end
+
+    def action_buttons
+      []
+    end
+
+    def empty_dashboard
+      'No exams yet'
+    end
+
+    def help_text
+      "Exam dashboard\n/exams\n/#{self.class::ENTER_COMMAND} <name>"
+    end
+  end
+
+  class StudentDashboard < Dashboard
+    ENTER_COMMAND = 'enter'
+    COMMANDS = %w[exams enter].freeze
+
+    def enter(name = '')
+      enter_exam(name)
+    end
+  end
+
+  class InstructorDashboard < Dashboard
+    ENTER_COMMAND = 'enterexam'
+    COMMANDS = %w[help exams enterexam addexam deleteexam reload exit].freeze
+
+    def help
+      exams
+    end
+
+    def enterexam(name = '')
+      enter_exam(name)
+    end
+
+    def addexam(rest = '')
+      code, type, extra = rest.strip.split(/\s+/, 3)
+      return reply('Usage: /addexam <exam code> [type]') if extra || !code&.match?(/\A[a-z][a-z0-9_-]{0,39}\z/i)
+
+      type ||= ExamWorkflows::DEFAULT
+      unless ExamWorkflows.valid?(type)
+        return reply("Unknown exam type #{type.inspect}. Available: #{ExamWorkflows::TYPES.keys.join(', ')}")
+      end
+
+      exam = @dbl.exams.create(code.downcase, type: type)
+      return reply("Exam #{code.downcase} already exists") unless exam
+
+      @api.send_message(
+        chat_id: @tguser.id,
+        text: "Exam added: #{exam.name} (#{exam.type})",
+        reply_markup: { inline_keyboard: [[exam_button(exam)]] }
+      )
+    end
+
+    def deleteexam(rest = '')
+      name = rest.strip
+      return reply('Usage: /deleteexam <exam code> --confirm') if name.empty?
+
+      unless name.end_with?(' --confirm')
+        exam = @dbl.exams.find_by_name(name)
+        return reply("Unknown exam #{name.inspect}. Use /exams to list exam codes.") unless exam
+
+        return reply("To permanently delete #{exam.name} and its data, send /deleteexam #{exam.name} --confirm")
+      end
+
+      name = name.delete_suffix(' --confirm').rstrip
+      deleted = @dbl.exams.delete(name)
+      return reply("Unknown exam #{name.inspect}. Use /exams to list exam codes.") unless deleted
+
+      @sessions.each_value do |session|
+        session.exam_name = nil if session.exam_name == deleted.name
+        session.instructor_exam_name = nil if session.instructor_exam_name == deleted.name
+      end
+      reply("Exam deleted: #{deleted.name}")
+    end
+
+    def reload
+      @dbl.reload
+      reply('Database reloaded')
+    end
+
+    private
+
+    def action_buttons
+      [
+        [{ text: 'Add exam', callback_data: '/addexam' }, { text: 'Delete exam', callback_data: '/deleteexam' }],
+        [{ text: 'Reload database', callback_data: '/reload' }, { text: 'Shut down bot', callback_data: '/exit' }]
+      ]
+    end
+
+    def help_text
+      "#{super}\n/addexam <exam code> [type]\n/deleteexam <exam code> --confirm\n/help\n/reload\n/exit"
+    end
+  end
+
   class PrivilegedCommand < Command
-    COMMANDS = (Command::COMMANDS + %w[
-      users addquestion questions resendquestions addexam startexam stopexam
-      startreview setgrades retrydeliveries answerstat answersof reviewstat reviewsof reviewsfor dumpdb reload exit
-    ]).freeze
+    DASHBOARD = InstructorDashboard
+    COMMANDS = %w[
+      help register leaveexam exit
+      users addquestion questions questionsof resendquestions startexam stopexam
+      startreview setgrades retrydeliveries answerstat answersof reviewstat reviewsof reviewsfor
+      dumpdb studentmode
+    ].freeze
 
     # interface commands
     def users
-      @api.send_message(chat_id: @tguser.id, text: '--- all users ---')
-      @dbl.users.each do |usr|
+      exam, = exam_context
+      return unless exam
+
+      @api.send_message(chat_id: @tguser.id, text: "--- users in #{exam.name} ---")
+      @dbl.memberships.students(exam.id).each do |usr|
         @api.send_message(chat_id: @tguser.id, text: "#{usr.userid} #{usr.username} #{usr.privlevel}")
       end
       @api.send_message(chat_id: @tguser.id, text: '---')
     end
 
     def addquestion(rest = '')
-      exam, arguments = exam_context(rest, missing: 'Use /addexam before adding questions')
+      exam, arguments = exam_context(rest)
       return unless exam
       return reply('The question bank is frozen for this exam') if @dbl.questions.frozen_bank?(exam.id)
 
       fields = arguments.match(/\A([1-9]\d{0,8})\s+([1-9]\d{0,8})\s+(\S.*)\z/m)
-      return reply('Usage: /addquestion <exam code> <question number> <variant number> <text>') unless fields
+      return reply('Usage: /addquestion <question number> <variant number> <text>') unless fields
 
       @dbl.questions.upsert(exam_id: exam.id, number: fields[1].to_i, variant: fields[2].to_i, text: fields[3])
       reply('question added or updated')
@@ -279,7 +411,7 @@ class Handler
     def questions(rest = '')
       exam, arguments = exam_context(rest)
       return unless exam
-      return reply('Usage: /questions <exam code>') unless arguments.empty?
+      return reply('Usage: /questions') unless arguments.empty?
 
       reply('--- all questions ---')
       @dbl.questions.for_exam(exam.id).each { |question| reply("#{question.number} #{question.variant} #{question.text}") }
@@ -287,14 +419,29 @@ class Handler
       reply('Question bank must contain consecutive question numbers with the same variants') unless @dbl.questions.valid_count(exam.id)
     end
 
-    def resendquestions(rest = '')
-      return reply('Usage: /resendquestions <exam code> <Telegram ID or registered name>') if rest.strip.empty?
-
-      exam, key = exam_context(rest, missing: 'No exam to resend questions for')
+    def questionsof(rest = '')
+      exam, key = exam_context(rest)
       return unless exam
-      return reply('Usage: /resendquestions <exam code> <Telegram ID or registered name>') if key.empty?
+      return reply('Usage: /questionsof <Telegram ID or registered name>') if key.empty?
 
-      student = resend_recipient(key, exam)
+      student = find_participant(key, exam)
+      return unless student
+
+      questions = @dbl.questions.assigned_to(exam_id: exam.id, user_id: student.id)
+      recipient = "#{student.username} (#{student.userid})"
+      return reply("No assigned questions for #{recipient}") if questions.empty?
+
+      messages = ["Assigned questions for #{recipient}"]
+      messages.concat(questions.map { |question| question_message(question) })
+      reply(messages.join("\n"))
+    end
+
+    def resendquestions(rest = '')
+      exam, key = exam_context(rest)
+      return unless exam
+      return reply('Usage: /resendquestions <Telegram ID or registered name>') if key.empty?
+
+      student = find_participant(key, exam)
       return unless student
 
       questions = @dbl.questions.assigned_to(exam_id: exam.id, user_id: student.id)
@@ -305,24 +452,10 @@ class Handler
       reply("Resent #{sent}/#{questions.size} assigned questions to #{recipient}")
     end
 
-    def addexam(rest = '')
-      code, type, extra = rest.strip.split(/\s+/, 3)
-      code ||= 'exam'
-      type ||= ExamWorkflows::DEFAULT
-      return reply('Usage: /addexam <exam code> [type]') if extra || !code.match?(/\A[a-z][a-z0-9_-]{0,39}\z/i)
-      return reply("Unknown exam type #{type.inspect}. Available: #{ExamWorkflows::TYPES.keys.join(', ')}") unless ExamWorkflows.valid?(type)
-
-      if @dbl.exams.create(code.downcase, type: type)
-        reply("Exam added: #{code.downcase} (#{type})")
-      else
-        reply("Exam #{code.downcase} already exists")
-      end
-    end
-
     def startexam(rest = '')
       exam, arguments = exam_context(rest)
       return unless exam
-      return reply('Usage: /startexam <exam code>') unless arguments.empty?
+      return reply('Usage: /startexam') unless arguments.empty?
       return reply('Exam currently not in stopped mode') unless exam.workflow.allows?(exam.state, :start)
 
       phase = exam.workflow.next_phase(:start)
@@ -346,9 +479,9 @@ class Handler
     end
 
     def stopexam(rest = '')
-      exam, arguments = exam_context(rest, missing: 'No exam to stop')
+      exam, arguments = exam_context(rest)
       return unless exam
-      return reply('Usage: /stopexam <exam code>') unless arguments.empty?
+      return reply('Usage: /stopexam') unless arguments.empty?
       return reply('Exam already stopped') if exam.state == :stopped
 
       @dbl.exams.set_state(exam.id, exam.workflow.next_phase(:stop))
@@ -356,9 +489,9 @@ class Handler
     end
 
     def startreview(rest = '')
-      exam, arguments = exam_context(rest, missing: 'No exam to start review')
+      exam, arguments = exam_context(rest)
       return unless exam
-      return reply('Usage: /startreview <exam code> [force]') unless ['', 'force'].include?(arguments)
+      return reply('Usage: /startreview [force]') unless ['', 'force'].include?(arguments)
 
       phase = exam.workflow.next_phase(:start_review)
       return reply('This exam type has no separate review phase') unless phase
@@ -383,9 +516,9 @@ class Handler
     end
 
     def setgrades(rest = '')
-      exam, arguments = exam_context(rest, missing: 'No exam to set grades')
+      exam, arguments = exam_context(rest)
       return unless exam
-      return reply('Usage: /setgrades <exam code> [force]') unless ['', 'force'].include?(arguments)
+      return reply('Usage: /setgrades [force]') unless ['', 'force'].include?(arguments)
       return reply('Exam currently not in reviewing mode') unless exam.workflow.allows?(exam.state, :grade)
       return if deliveries_block_transition?(exam, arguments, 'setgrades')
 
@@ -410,16 +543,16 @@ class Handler
     def retrydeliveries(rest = '')
       exam, arguments = exam_context(rest)
       return unless exam
-      return reply('Usage: /retrydeliveries <exam code>') unless arguments.empty?
+      return reply('Usage: /retrydeliveries') unless arguments.empty?
       return reply('There is no active exam stage') if exam.state == :stopped
 
       report_deliveries(deliveries(exam), confirm: true)
     end
 
     def answerstat(rest = '')
-      exam, arguments = exam_context(rest, missing: "ANSWERS:\nNo exam")
+      exam, arguments = exam_context(rest)
       return unless exam
-      return reply('Usage: /answerstat <exam code>') unless arguments.empty?
+      return reply('Usage: /answerstat') unless arguments.empty?
 
       stat = @dbl.reports.answer_stats(exam.id)
 
@@ -468,7 +601,7 @@ class Handler
     def reviewstat(rest = '')
       exam, arguments = exam_context(rest)
       return unless exam
-      return reply('Usage: /reviewstat <exam code>') unless arguments.empty?
+      return reply('Usage: /reviewstat') unless arguments.empty?
 
       stat = @dbl.reports.review_stats(exam.id)
       apitext = stat.map do |student|
@@ -562,28 +695,25 @@ class Handler
       end
     end
 
-    def reload
-      @dbl.reload
-      reply('Database reloaded')
-    end
-
-    def exit
-      true
+    def studentmode
+      @session.instructor_exam_name = @session.exam_name
+      @session.student_mode = true
+      reply('Student mode enabled. Use /join to enroll and /adminmode to return to instructor commands.')
     end
 
     private
 
-    def resend_recipient(key, exam)
+    def find_participant(key, exam)
+      members = @dbl.memberships.students(exam.id)
       students = if key.match?(/\A[0-9]+\z/)
-                   user = @dbl.users.find_by_telegram_id(key)
-                   user&.regular? ? [user] : []
+                   members.select { |user| user.userid == key.to_i }
                  else
-                   @dbl.users.regular_by_name(key).select { |user| @dbl.memberships.member?(exam.id, user.id) }
+                   members.select { |user| user.username == key }
                  end
       return students.first if students.one?
 
       text = if students.empty?
-               "No regular student found for #{key.inspect}"
+               "No student found in this exam for #{key.inspect}"
              else
                "Multiple students match #{key.inspect}. Use a Telegram ID from /users."
              end
@@ -606,40 +736,51 @@ class Handler
       pending = @dbl.deliveries.pending_count(exam.id, exam.state)
       return false if pending.zero?
 
-      code = exam_label(exam)
-      suffix = code ? " #{code}" : ''
-      reply("#{pending} exam messages are pending. Use /retrydeliveries#{suffix} or /#{command}#{suffix} force to advance anyway.")
+      reply("#{pending} exam messages are pending. Use /retrydeliveries or /#{command} force to advance anyway.")
       true
     end
 
     def help_text
       <<~HELP
-        /exams
-        /addquestion exam n v text
-        /questions exam
-        /resendquestions exam <Telegram ID or registered name>
+        Exam #{@session.exam_name}
+        /addquestion n v text
+        /questions
+        /questionsof <Telegram ID or registered name>
+        /resendquestions <Telegram ID or registered name>
         /users
-        /retrydeliveries exam
-        /addexam exam [peer_review]
-        /startexam exam
-        /startreview exam [force]
-        /setgrades exam [force]
-        /stopexam exam
-        /answersof exam tguser
-        /answerstat exam
-        /reviewsof exam tguser
-        /reviewstat exam
-        /reload
+        /retrydeliveries
+        /startexam
+        /startreview [force]
+        /setgrades [force]
+        /stopexam
+        /answersof tguser
+        /answerstat
+        /reviewsof tguser
+        /reviewsfor tguser
+        /reviewstat
+        /register [name]
+        /dumpdb
+        /studentmode
+        /leaveexam
         /exit
       HELP
     end
   end
 
   class NonPrivilegedCommand < Command
-    COMMANDS = (Command::COMMANDS + %w[answer lookup_question lookup_answer review lookup_review]).freeze
+    DASHBOARD = StudentDashboard
+    COMMANDS = %w[help register join leaveexam answer lookup_question lookup_answer review lookup_review].freeze
+
+    def join(name = '')
+      return reply('An instructor has not been configured yet') unless @dbl.users.administrator?
+
+      exam, = exam_context
+      name = name.strip
+      enroll(exam, name, preserve_name: name.empty?) if exam
+    end
 
     def answer(rest = '')
-      exam, arguments = exam_context(rest, missing: 'No exam to send answer')
+      exam, arguments = exam_context(rest)
       return unless exam
       return reply('Exam not accepting answers now') unless exam.workflow.allows?(exam.state, :submit)
 
@@ -664,7 +805,7 @@ class Handler
     end
 
     def lookup_question(rest = '')
-      exam, number = exam_context(rest, missing: 'No exam to lookup')
+      exam, number = exam_context(rest)
       return unless exam
       return unless check_question_number(exam, question_number(number))
 
@@ -674,7 +815,7 @@ class Handler
     end
 
     def lookup_answer(rest = '')
-      exam, number = exam_context(rest, missing: 'No exam to lookup')
+      exam, number = exam_context(rest)
       return unless exam
       return unless check_question_number(exam, question_number(number))
       return reply('Exam not accepting answers now') unless exam.workflow.allows?(exam.state, :submit)
@@ -687,17 +828,19 @@ class Handler
     end
 
     def review(rest = '')
-      match = rest.strip.match(/\A(\d+)\s+(\-?\d+)\s+(\S.*)\z/m)
+      exam, arguments = exam_context(rest)
+      return unless exam
+
+      match = arguments.match(/\A(\d+)\s+(-?\d+)\s+(\S.*)\z/m)
       return reply('You need to specify review number, grade and review text') unless match
 
       id, grade = match[1].to_i, match[2].to_i
       return reply('Grade shall be 1 .. 10') unless (1..10).cover?(grade)
 
-      user = @dbl.users.find_by_telegram_id(@tguser.id)
-      assignment = @dbl.review_assignments.find_for_reviewer(id, reviewer_id: user.id)
+      reviewer = @dbl.users.find_by_telegram_id(@tguser.id)
+      assignment = review_assignment(exam, reviewer, id)
       return reply("#{id} is not your review assignment") unless assignment
 
-      exam = exam_for_review(assignment)
       saved = @dbl.transaction(:immediate) do
         current = @dbl.exams.find_by_id(exam.id)
         next unless current.workflow.allows?(current.state, :review)
@@ -707,18 +850,20 @@ class Handler
       return reply('Exam not accepting reviews now') unless saved
 
       reply("Review assignment #{id} recorded/updated")
-      required = @dbl.review_assignments.count_for_reviewer(user.id, exam_id: exam.id)
-      submitted = @dbl.reviews.count_for_reviewer(user.id, exam_id: exam.id)
+      required = @dbl.review_assignments.count_for_reviewer(reviewer.id, exam_id: exam.id)
+      submitted = @dbl.reviews.count_for_reviewer(reviewer.id, exam_id: exam.id)
       reply("You sent #{submitted} out of #{required} required reviews")
     end
 
     def lookup_review(rest = '')
-      id = question_number(rest)
-      user = @dbl.users.find_by_telegram_id(@tguser.id)
-      assignment = @dbl.review_assignments.find_for_reviewer(id, reviewer_id: user.id)
+      exam, number = exam_context(rest)
+      return unless exam
+
+      id = question_number(number)
+      reviewer = @dbl.users.find_by_telegram_id(@tguser.id)
+      assignment = review_assignment(exam, reviewer, id)
       return reply("#{id} is not your review assignment") unless assignment
 
-      exam = exam_for_review(assignment)
       return reply('Exam not accepting reviews now') unless exam.workflow.allows?(exam.state, :review)
 
       review = @dbl.reviews.find_by_assignment(assignment.id)
@@ -727,14 +872,15 @@ class Handler
 
     private
 
-    def exam_for_review(assignment)
-      question = @dbl.user_questions.find_by_id(assignment.user_question_id)
-      @dbl.exams.find_by_id(question.exam_id)
+    def review_assignment(exam, reviewer, id)
+      return unless reviewer
+
+      @dbl.review_assignments.find_for_reviewer(id, reviewer_id: reviewer.id, exam_id: exam.id)
     end
 
     def assigned_question(exam, number)
       user = @dbl.users.find_by_telegram_id(@tguser.id)
-      return unless @dbl.memberships.member?(exam.id, user.id)
+      return unless user && @dbl.memberships.member?(exam.id, user.id)
 
       @dbl.user_questions.find_for_user(exam_id: exam.id, user_id: user.id, number: number)
     end
@@ -753,37 +899,62 @@ class Handler
 
     def help_text
       <<~HELP
-        /exams -- list exams.
-        /join exam [name] -- register for an exam.
-        /register [name] -- change your name.
-        /answer exam n text -- send an answer to question n.
-        /lookup_question exam n -- look up question n.
-        /lookup_answer exam n -- look up your answer to question n.
+        Exam #{@session.exam_name}
+        /join [name] -- register for this exam.
+        /register [name] -- register or change your name.
+        /answer n text -- send an answer to question n.
+        /lookup_question n -- look up question n.
+        /lookup_answer n -- look up your answer to question n.
         /review r grade text -- send review assignment r, set grade (from 1 to 10), send explanation.
         /lookup_review r -- lookup your review assignment in r's review.
+        /leaveexam -- return to the dashboard.
       HELP
     end
   end
 
+  module StudentMode
+    def adminmode
+      @session.exam_name = @session.instructor_exam_name
+      @session.instructor_exam_name = nil
+      @session.student_mode = false
+      return InstructorDashboard.new(@api, @tguser, @dbl, session: @session).exams unless @session.exam_name
+
+      reply("Instructor mode enabled for exam #{@session.exam_name}. Use /help to see instructor commands.")
+    end
+
+    private
+
+    def help_text
+      "#{super.chomp}\n/adminmode -- return to instructor mode."
+    end
+  end
+
+  class StudentModeDashboard < StudentDashboard
+    include StudentMode
+
+    COMMANDS = (StudentDashboard::COMMANDS + %w[adminmode]).freeze
+  end
+
+  class StudentModeCommand < NonPrivilegedCommand
+    include StudentMode
+
+    DASHBOARD = StudentModeDashboard
+    COMMANDS = (NonPrivilegedCommand::COMMANDS + %w[adminmode]).freeze
+  end
+
   # returns true if we need to exit
   def process_message(api, message)
-    Logger.print "process_message: #{message.text}"
+    process_command(api, message.from, message.chat, message.text)
+  end
 
-    Logger.print 'nil message' if message.text.nil?
-    return false if message.text.nil?
+  def process_callback(api, callback)
+    chat = callback.message&.chat
+    return false unless chat&.type == 'private' && chat.id == callback.from.id
 
-    Logger.print 'incorrect message' unless message.text.start_with?('/')
-    return false unless message.text.start_with?('/')
+    api.answer_callback_query(callback_query_id: callback.id)
+    return false unless callback.data&.match?(%r{\A/(?:addexam|deleteexam|reload|exit|enter(?:exam)? [^\n]+)\z})
 
-    match = message.text.match(/\A\/([a-z][a-z0-9_]*)(?:\s+(.*))?\z/m)
-    return false unless match
-
-    command, rest = match.captures
-    tguser = message.from
-    tgchat = message.chat
-    Logger.print "C: /#{command} from <#{tguser.id}> in chat <#{tgchat.id}> with rest <#{rest}>"
-    cmnd = get_command(api, tguser)
-    rest.nil? || rest.empty? ? cmnd.try_call(command) : cmnd.try_call(command, rest)
+    process_command(api, callback.from, chat, callback.data)
   end
 
   def shutdown
@@ -792,20 +963,27 @@ class Handler
 
   private
 
+  def process_command(api, tguser, chat, text)
+    match = text&.match(%r{\A/([a-z][a-z0-9_]*)(?:\s+(.*))?\z}m)
+    return false unless match
+
+    command, rest = match.captures
+    Logger.print "C: /#{command} from <#{tguser.id}> in chat <#{chat.id}> with rest <#{rest}>"
+    cmnd = get_command(api, tguser)
+    rest.nil? || rest.empty? ? cmnd.try_call(command) : cmnd.try_call(command, rest)
+  end
+
   def get_command(api, tguser)
     dbuser = @dbl.users.find_by_telegram_id(tguser.id)
+    session = @sessions[tguser.id] ||= Session.new
+    command = command_class(dbuser, session)
+    command.new(api, tguser, @dbl, session: session, sessions: @sessions)
+  end
 
-    # case when no user present
-    return Command.new(api, tguser, @dbl) unless dbuser
+  def command_class(dbuser, session)
+    return session.exam_name ? NonPrivilegedCommand : StudentDashboard unless dbuser&.privileged?
+    return session.exam_name ? StudentModeCommand : StudentModeDashboard if session.student_mode
 
-    # regular case
-    case UserStates.to_sym(dbuser.privlevel)
-    when :nonexistent
-      Command.new(api, tguser, @dbl)
-    when :privileged
-      PrivilegedCommand.new(api, tguser, @dbl)
-    else
-      NonPrivilegedCommand.new(api, tguser, @dbl)
-    end
+    session.exam_name ? PrivilegedCommand : InstructorDashboard
   end
 end

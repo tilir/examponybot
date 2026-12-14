@@ -10,6 +10,7 @@
 require 'minitest/autorun'
 require 'minitest/mock'
 require 'tmpdir'
+require 'telegram/bot'
 require 'handlers'
 require 'pseudoapi'
 require 'importer'
@@ -32,10 +33,14 @@ describe 'Exam workflow safeguards' do
   end
 
   def prepare_exam(*students)
+    @db.exams.create('exam')
+    command('/enterexam exam')
     command('/register Instructor')
-    command('/addexam')
     command('/addquestion 1 1 What is Ruby?')
-    students.each { |id| command('/register', id) }
+    students.each do |id|
+      command('/enter exam', id)
+      command('/register', id)
+    end
   end
 
   def prepare_reviews
@@ -46,14 +51,92 @@ describe 'Exam workflow safeguards' do
 
   it 'allows instructor commands immediately for the configured account' do
     assert_predicate @db.users.find_by_telegram_id(100), :privileged?
-    assert_includes command('/help'), '/exit'
-    assert_includes command('/register Other', 200), 'No exam to register'
+    assert_includes command('/exams'), '/exit'
+    assert_includes command('/register Other', 200), 'Unknown command /register'
     assert_nil @db.users.find_by_telegram_id(200)
+    @db.exams.create('exam')
+    command('/enterexam exam')
+
     assert_includes command('/register Instructor'), 'name changed from 100 to Instructor'
-    command('/addexam')
+    command('/enter exam', 200)
 
     assert_includes command('/register Student', 200), 'registered as regular'
     assert_predicate @db.users.find_by_telegram_id(200), :regular?
+  end
+
+  it 'lets the instructor test enrollment and submissions from the same account' do
+    command('/addexam another')
+    prepare_exam
+    instructor = @db.users.find_by_telegram_id(100)
+    exam = @db.exams.find_by_name('exam')
+
+    assert_includes command('/join'), 'Unknown command /join'
+    assert_includes command('/help'), '/studentmode'
+    command('/enter exam', 200)
+    command('/register Student', 200)
+
+    assert_includes command('/studentmode', 200), 'Unknown command /studentmode'
+    assert_includes command('/adminmode', 200), 'Unknown command /adminmode'
+    assert_includes command('/studentmode'), 'Student mode enabled'
+    help = command('/help')
+
+    assert_includes help, '/answer n text'
+    assert_includes help, '/adminmode'
+    refute_includes help, '/startexam'
+    assert_includes command('/startexam'), 'Unknown command /startexam'
+    assert_includes command('/join'), 'Joined exam exam in student mode'
+    assert_equal [exam.id], @db.memberships.exams_for(instructor.id)
+    assert_predicate @db.users.find_by_telegram_id(100), :privileged?
+
+    assert_includes command('/leaveexam'), '/enter <name>'
+    assert_includes command('/enter another'), 'Entered exam another'
+    assert_includes command('/adminmode'), 'Instructor mode enabled for exam exam.'
+    assert_includes command('/startexam'), '100 : [exam] Question 1, variant 1'
+    assert_includes command('/resendquestions Instructor'), '100 : [exam] Question 1, variant 1'
+    command('/studentmode')
+
+    assert_includes command('/lookup_question 1'), 'What is Ruby?'
+    assert_includes command('/answer 1 Sample answer'), 'Answer recorded'
+    command('/adminmode')
+
+    assert_includes command('/answerstat'), 'Student: @Instructor (100)'
+    assert_includes command('/startreview'), 'At least 3 students'
+  end
+
+  it 'counts an enrolled instructor as a peer reviewer and grades their submission' do
+    prepare_exam(200, 300)
+    command('/studentmode')
+    command('/register Instructor')
+    command('/adminmode')
+    command('/startexam')
+    command('/studentmode')
+    [100, 200, 300].each { |id| command('/answer 1 Sample answer', id) }
+    command('/adminmode')
+
+    assert_includes command('/startreview'), '100 : Review assignment:'
+    exam = @db.exams.find_by_name('exam')
+    instructor = @db.users.find_by_telegram_id(100)
+    question = @db.user_questions.find_for_user(exam_id: exam.id, user_id: instructor.id, number: 1)
+    peer_ids = [200, 300].map { |id| @db.users.find_by_telegram_id(id).id }
+
+    assert_equal peer_ids, @db.review_assignments.reviewers_for_question(question.id)
+
+    command('/studentmode')
+    [100, 200, 300].each do |id|
+      user = @db.users.find_by_telegram_id(id)
+      assignments = @db.review_assignments.for_reviewer(user.id, exam_id: exam.id)
+
+      assert_equal 2, assignments.size
+      assignments.each { |assignment| command("/review #{assignment.id} 10 Review from #{id}", id) }
+    end
+    command('/adminmode')
+
+    assert_includes command('/reviewstat'), "Student: @Instructor (100)\nReviews submitted: 2"
+    grades = command('/setgrades')
+
+    assert_includes grades, '100 : Your approx grade is 10'
+    assert_includes grades, '200 : Your approx grade is 10'
+    assert_includes grades, 'Review from 100'
   end
 
   it 'rejects inherited and internal methods for every role' do
@@ -68,9 +151,8 @@ describe 'Exam workflow safeguards' do
     assert_equal :stopped, @db.exams.find_by_name('exam').state
   end
 
-  it 'shows exit only to the instructor and accepts it without an exam code' do
+  it 'offers help and exit to instructors both inside an exam and on the dashboard' do
     prepare_exam(200)
-    command('/addexam another peer_review')
 
     assert_includes command('/help'), '/exit'
     refute_includes command('/help', 200), '/exit'
@@ -81,6 +163,113 @@ describe 'Exam workflow safeguards' do
     refute @handler.process_message(@api, student)
     assert_includes @api.text!, 'Unknown command /exit'
     assert @handler.process_message(@api, teacher)
+    command('/studentmode')
+
+    refute @handler.process_message(@api, teacher)
+    assert_includes @api.text!, 'Unknown command /exit'
+    command('/adminmode')
+    command('/leaveexam')
+    help = command('/help')
+
+    assert_includes help, '/exit'
+    assert_includes help, '/enterexam'
+    refute_includes help, '/startexam'
+    assert @handler.process_message(@api, teacher)
+  end
+
+  it 'shows role-specific dashboard buttons and checks permissions on callback presses' do
+    @db.exams.create('practice')
+    actor = PseudoTGUser.new(200, 'Student')
+    capture_buttons = lambda do |id|
+      markup = nil
+      @api.stub(:send_message, ->(**request) { markup = request.fetch(:reply_markup) }) { command('/exams', id) }
+      markup.fetch(:inline_keyboard).flatten
+    end
+
+    student_buttons = capture_buttons.call(200)
+    instructor_buttons = capture_buttons.call(100)
+
+    assert_equal [{ text: 'Open practice', callback_data: '/enter practice' }], student_buttons
+    assert_equal [
+      { text: 'Open practice', callback_data: '/enterexam practice' },
+      { text: 'Add exam', callback_data: '/addexam' },
+      { text: 'Delete exam', callback_data: '/deleteexam' },
+      { text: 'Reload database', callback_data: '/reload' },
+      { text: 'Shut down bot', callback_data: '/exit' }
+    ], instructor_buttons
+
+    api = Minitest::Mock.new
+    api.expect(:answer_callback_query, true, callback_query_id: '1')
+    api.expect(:send_message, true) do |chat_id:, text:|
+      chat_id == actor.id && text.include?('Unknown command /exit')
+    end
+    api.expect(:answer_callback_query, true, callback_query_id: '2')
+    api.expect(:send_message, true) do |chat_id:, text:|
+      chat_id == actor.id && text.include?('Entered exam practice')
+    end
+
+    callback = lambda do |id, data|
+      Telegram::Bot::Types::CallbackQuery.new(
+        id: id, data: data, chat_instance: 'private',
+        from: { id: actor.id, is_bot: false, first_name: 'Student' },
+        message: { message_id: 1, date: 0, chat: { id: actor.id, type: 'private' } }
+      )
+    end
+    refute @handler.process_callback(api, callback.call('1', '/exit'))
+    refute @handler.process_callback(api, callback.call('2', student_buttons.first[:callback_data]))
+    assert_includes command('/join', actor.id), 'registered as regular'
+    api.verify
+  end
+
+  it 'creates the first exam from the instructor dashboard and offers to open it' do
+    assert_includes command('/addexam'), 'Usage: /addexam'
+    assert_includes command('/addexam draft', 200), 'Unknown command /addexam'
+    assert_empty @db.exams
+
+    sent = []
+    @api.stub(:send_message, ->(**request) { sent << request }) { command('/addexam draft') }
+
+    assert_equal 'Exam added: draft (peer_review)', sent.fetch(0).fetch(:text)
+    assert_equal '/enterexam draft', sent.dig(0, :reply_markup, :inline_keyboard, 0, 0, :callback_data)
+    assert_includes command('/addexam draft'), 'already exists'
+    assert_includes command('/enterexam draft'), 'Entered exam draft'
+    assert_includes command('/addexam other'), 'Unknown command /addexam'
+    assert_nil @db.exams.find_by_name('other')
+  end
+
+  it 'deletes only the confirmed exam and clears selections for accounts inside it' do
+    command('/addexam keep')
+    prepare_reviews
+    command('/startreview')
+    exam = @db.exams.find_by_name('exam')
+    keep = @db.exams.find_by_name('keep')
+    author = @db.users.find_by_telegram_id(200)
+    reviewer = @db.users.find_by_telegram_id(300)
+    review = @db.review_assignments.for_reviewer(reviewer.id, exam_id: exam.id).first
+    command("/review #{review.id} 10 Correct", reviewer.userid)
+    @db.memberships.join(keep.id, author.id)
+
+    assert_includes command('/deleteexam exam --confirm'), 'Unknown command /deleteexam'
+    assert @db.deliveries.planned?(exam.id, :reviewing)
+
+    command('/leaveexam')
+
+    assert_includes command('/deleteexam exam'), '/deleteexam exam --confirm'
+    assert_includes command('/deleteexam exam --confirm', 400), 'Unknown command /deleteexam'
+    refute_nil @db.exams.find_by_id(exam.id)
+    assert_includes command('/deleteexam exam --confirm'), 'Exam deleted: exam'
+    assert_nil @db.exams.find_by_name('exam')
+    assert_empty @db.questions.for_exam(exam.id)
+    assert_empty @db.answers.for_user(author.id, exam_id: exam.id)
+    assert_nil @db.reviews.find_by_assignment(review.id)
+    refute @db.deliveries.planned?(exam.id, :reviewing)
+    assert_equal [keep.id], @db.memberships.exams_for(author.id)
+    assert_empty @db.execute('PRAGMA foreign_key_check')
+
+    command('/addexam exam')
+
+    assert_includes command('/answer 1 New answer', 200), 'Unknown command /answer'
+    assert_includes command('/exams', 200), '/enter <name>'
   end
 
   it 'rejects invalid banks and freezes the valid bank even after stopping' do
@@ -107,6 +296,8 @@ describe 'Exam workflow safeguards' do
     command('/startexam')
 
     assert_includes command('/startreview'), 'At least 3 students'
+    command('/enter exam', 400)
+
     assert_includes command('/register Late', 400), 'registered as regular'
     [200, 300].each { |id| command('/answer 1 Sample answer', id) }
 
@@ -117,6 +308,8 @@ describe 'Exam workflow safeguards' do
     command('/startreview')
 
     assert_equal :reviewing, @db.exams.find_by_name('exam').state
+    command('/enter exam', 500)
+
     assert_includes command('/register Too late', 500), 'review has started'
     command('/stopexam')
 
@@ -288,7 +481,9 @@ describe 'SQLite maintenance and delivery recovery' do
       handler.dbl.users.upsert(telegram_id: 100, level: :privileged, name: 'Instructor')
       replacement = DBLayer.new(replacement_path)
       replacement.users.upsert(telegram_id: 100, level: :privileged, name: 'Instructor')
-      replacement.users.upsert(telegram_id: 200, level: :regular, name: 'Restored student')
+      exam = replacement.exams.create('restored')
+      student = replacement.users.upsert(telegram_id: 200, level: :regular, name: 'Restored student')
+      replacement.memberships.join(exam.id, student.id)
       replacement.close
       File.rename(replacement_path, path)
       teacher = PseudoTGUser.new(100, 'Instructor')
@@ -296,6 +491,7 @@ describe 'SQLite maintenance and delivery recovery' do
       api = PseudoApi.new
 
       handler.process_message(api, PseudoMessage.new(teacher, chat, '/reload'))
+      handler.process_message(api, PseudoMessage.new(teacher, chat, '/enterexam restored'))
       handler.process_message(api, PseudoMessage.new(teacher, chat, '/users'))
 
       assert_includes api.text, 'Database reloaded'
@@ -311,9 +507,10 @@ describe 'Parallel typed exams' do
     @handler = Handler.new(':memory:', admin_id: 100)
     @db = @handler.dbl
     @api = PseudoApi.new
-    command('/register Instructor')
     command('/addexam algorithms peer_review')
     command('/addexam systems')
+    command('/enterexam algorithms')
+    command('/register Instructor')
   end
 
   after do
@@ -326,32 +523,69 @@ describe 'Parallel typed exams' do
     @api.text!
   end
 
+  def select_exam(name, id = 100)
+    command('/leaveexam', id)
+    command(id == 100 ? "/enterexam #{name}" : "/enter #{name}", id)
+  end
+
   it 'allows independent enrollment, submissions, reviews, and grades for two exams' do
     algorithms = @db.exams.find_by_name('algorithms')
     systems = @db.exams.find_by_name('systems')
-    command('/addquestion algorithms 1 1 Describe a heap.')
-    [200, 300, 400].each { |id| command('/join algorithms', id) }
-    [200, 500, 600].each { |id| command('/join systems', id) }
+    command('/addquestion 1 1 Describe a heap.')
+    [200, 300, 400].each do |id|
+      select_exam('algorithms', id)
+      command('/join', id)
+    end
+    [200, 500, 600].each do |id|
+      select_exam('systems', id)
+      command('/join', id)
+    end
 
-    assert_includes command('/startexam algorithms'), '[algorithms] Question 1, variant 1: Describe a heap.'
-    assert_includes command('/addquestion systems 1 1 Describe a page table.'), 'question added or updated'
-    assert_includes command('/startexam systems'), '[systems] Question 1, variant 1: Describe a page table.'
+    assert_includes command('/users'), 'User 300'
+    refute_includes command('/users'), 'User 500'
+    assert_includes command('/startexam systems'), 'Usage: /startexam'
+    assert_equal :stopped, @db.exams.find_by_id(systems.id).state
+    assert_includes command('/startexam'), '[algorithms] Question 1, variant 1: Describe a heap.'
+
+    select_exam('systems')
+
+    assert_includes command('/addquestion 1 1 Describe a page table.'), 'question added or updated'
+    assert_includes command('/startexam'), '[systems] Question 1, variant 1: Describe a page table.'
+    assert_includes command('/answer 1 Systems answer', 200), 'Answer recorded'
+
+    command('/leaveexam', 200)
+
     assert_includes command('/exams', 200), 'systems | peer_review | answering | registration open, joined'
-    assert_includes command('/answer 1 Ambiguous', 200), 'Specify an exam code'
-    assert_includes command('/lookup_question algorithms 1', 500), "You don't have this question yet"
+    assert_includes command('/answer 1 Ambiguous', 200), 'Unknown command /answer'
 
-    assert_includes command('/answer systems 1 Systems answer', 200), 'Answer recorded'
-    [200, 300, 400].each { |id| command('/answer algorithms 1 Algorithms answer', id) }
-    assert_includes command('/startreview systems'), 'At least 3 students'
-    assert_includes command('/startreview algorithms'), '[algorithms] Review assignment:'
-    assert_includes command('/join algorithms', 700), 'review has started'
-    assert_includes command('/join systems', 700), '[systems] Question 1'
+    select_exam('algorithms', 500)
+
+    assert_includes command('/lookup_question 1', 500), "You don't have this question yet"
+
+    select_exam('algorithms', 200)
+    select_exam('systems', 500)
+    [200, 300, 400].each { |id| command('/answer 1 Algorithms answer', id) }
+
+    assert_includes command('/startreview'), 'At least 3 students'
+
+    select_exam('algorithms')
+
+    assert_includes command('/startreview'), '[algorithms] Review assignment:'
+
+    select_exam('algorithms', 700)
+
+    assert_includes command('/join', 700), 'review has started'
+
+    select_exam('systems', 700)
+
+    assert_includes command('/join', 700), '[systems] Question 1'
 
     user = @db.users.find_by_telegram_id(200)
+
     assert_equal ['Algorithms answer'], @db.answers.for_user(user.id, exam_id: algorithms.id).map(&:text)
     assert_equal ['Systems answer'], @db.answers.for_user(user.id, exam_id: systems.id).map(&:text)
-    algorithm_tasks = @db.review_assignments.for_reviewer(user.id, exam_id: algorithms.id)
 
+    algorithm_tasks = @db.review_assignments.for_reviewer(user.id, exam_id: algorithms.id)
     [200, 300, 400].each do |id|
       reviewer = @db.users.find_by_telegram_id(id)
       @db.review_assignments.for_reviewer(reviewer.id, exam_id: algorithms.id).each do |task|
@@ -359,27 +593,38 @@ describe 'Parallel typed exams' do
       end
     end
 
-    assert_includes command('/setgrades algorithms'), '[algorithms] Your approx grade is 10'
-    [500, 600].each { |id| command('/answer systems 1 Systems answer', id) }
-    command('/startreview systems')
+    assert_includes command('/setgrades'), '[algorithms] Your approx grade is 10'
 
+    [500, 600].each { |id| command('/answer 1 Systems answer', id) }
+    select_exam('systems')
+    command('/startreview')
+    select_exam('systems', 200)
     system_tasks = @db.review_assignments.for_reviewer(user.id, exam_id: systems.id)
+
     assert_equal 2, system_tasks.size
-    assert_includes command("/review #{algorithm_tasks.first.id} 1 Old exam", 200), 'Exam not accepting reviews now'
+    assert_includes command("/review #{algorithm_tasks.first.id} 1 Old exam", 200), 'is not your review assignment'
+    assert_includes command("/lookup_review #{algorithm_tasks.first.id}", 200), 'is not your review assignment'
     assert_includes command("/review #{system_tasks.first.id} 8 Good", 200), 'You sent 1 out of 2 required reviews'
 
     assert_equal :grading, @db.exams.find_by_id(algorithms.id).state
     assert_equal :reviewing, @db.exams.find_by_id(systems.id).state
-    refute_includes command('/answerstat algorithms'), 'User 500'
-    assert_includes command('/reviewsof systems 200'), 'Systems answer'
+    assert_includes command('/reviewsof 200'), 'Systems answer'
+
+    select_exam('algorithms')
+
+    refute_includes command('/answerstat'), 'User 500'
   end
 
   it 'rejects unknown types and question assignments across exam boundaries' do
+    command('/leaveexam')
+
     assert_includes command('/addexam homework homework'), 'Unknown exam type'
     assert_nil @db.exams.find_by_name('homework')
 
-    command('/join algorithms', 200)
-    command('/addquestion systems 1 1 A systems question')
+    select_exam('algorithms', 200)
+    command('/join', 200)
+    select_exam('systems')
+    command('/addquestion 1 1 A systems question')
     algorithms = @db.exams.find_by_name('algorithms')
     systems = @db.exams.find_by_name('systems')
     question = @db.questions.for_exam(systems.id).first
@@ -425,6 +670,14 @@ describe 'Single-exam database migration' do
       assert_equal [200, 300, 400], migrated.memberships.students(4).map(&:userid)
       assert_equal 10, migrated.answers.find_by_user_question(9).id
       assert_equal 12, migrated.reviews.find_by_assignment(11).id
+      assert_empty migrated.execute('PRAGMA foreign_key_check')
+
+      migrated.exams.delete('exam')
+
+      assert_empty migrated.exams
+      assert_nil migrated.answers.find_by_user_question(9)
+      assert_nil migrated.reviews.find_by_assignment(11)
+      assert_equal 3, migrated.users.to_a.size
       assert_empty migrated.execute('PRAGMA foreign_key_check')
     ensure
       migrated&.close

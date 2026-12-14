@@ -54,12 +54,6 @@ module DBCollections
       User.new(*row) if row
     end
 
-    def regular_by_name(name)
-      @db.execute(<<~SQL, name, UserStates.to_i(:regular)).map { |row| User.new(*row) }
-        SELECT id, userid, username, privlevel FROM users WHERE username = ? AND privlevel = ?
-      SQL
-    end
-
     def upsert(telegram_id:, level:, name:)
       raise ArgumentError, 'telegram_id, level and name must be provided' if telegram_id.nil? || level.nil? || name.nil?
 
@@ -214,6 +208,24 @@ module DBCollections
       end
     end
 
+    def delete(name)
+      @db.transaction(:immediate) do
+        exam = find_by_name(name)
+        next unless exam
+
+        # Older databases may have foreign keys without cascading deletes.
+        @db.execute(<<~SQL, exam.id)
+          DELETE FROM reviews WHERE revid IN (
+            SELECT ur.id FROM userreviews ur JOIN userquestions uq ON uq.id = ur.uqid WHERE uq.exam = ?
+          )
+        SQL
+        @db.execute('DELETE FROM userreviews WHERE uqid IN (SELECT id FROM userquestions WHERE exam = ?)', exam.id)
+        @db.execute('DELETE FROM answers WHERE uqid IN (SELECT id FROM userquestions WHERE exam = ?)', exam.id)
+        @db.execute('DELETE FROM exams WHERE id = ?', exam.id)
+        exam
+      end
+    end
+
     def set_state(id, state)
       @db.transaction(:immediate) do
         @db.execute('UPDATE exams SET state = ? WHERE id = ?', ExamStates.to_i(state), id)
@@ -256,10 +268,10 @@ module DBCollections
     end
 
     def students(exam_id)
-      @db.execute(<<~SQL, exam_id, UserStates.to_i(:regular)).map { |row| User.new(*row) }
+      @db.execute(<<~SQL, exam_id, UserStates.to_i(:nonexistent)).map { |row| User.new(*row) }
         SELECT u.id, u.userid, u.username, u.privlevel FROM exam_memberships m
         JOIN users u ON u.id = m.user
-        WHERE m.exam = ? AND u.privlevel = ?
+        WHERE m.exam = ? AND u.privlevel <> ?
         ORDER BY u.id
       SQL
     end
@@ -340,12 +352,12 @@ module DBCollections
     end
 
     def users_with_answers(exam_id:)
-      @db.execute(<<~SQL, UserStates.to_i(:regular), exam_id).map { |row| User.new(*row) }
+      @db.execute(<<~SQL, UserStates.to_i(:nonexistent), exam_id).map { |row| User.new(*row) }
         SELECT DISTINCT u.id, u.userid, u.username, u.privlevel FROM users u
         JOIN userquestions uq ON u.id = uq.user
         JOIN answers a ON uq.id = a.uqid
         JOIN exam_memberships m ON m.exam = uq.exam AND m.user = u.id
-        WHERE u.privlevel = ? AND uq.exam = ?
+        WHERE u.privlevel <> ? AND uq.exam = ?
         ORDER BY u.id
       SQL
     end
@@ -370,21 +382,22 @@ module DBCollections
       end
     end
 
-    def find_for_reviewer(id, reviewer_id:)
-      row = @db.get_first_row(<<~SQL, id, reviewer_id)
+    def find_for_reviewer(id, reviewer_id:, exam_id: nil)
+      row = @db.get_first_row(<<~SQL, id, reviewer_id, exam_id)
         SELECT ur.id, ur.reviewer, ur.uqid FROM userreviews ur
         JOIN userquestions uq ON uq.id = ur.uqid
         WHERE ur.id = ? AND ur.reviewer = ? AND ur.reviewer <> uq.user
+          AND uq.exam = COALESCE(?, uq.exam)
       SQL
       ReviewAssignment.new(*row) if row
     end
 
     def reviewers_for_question(user_question_id)
-      @db.execute(<<~SQL, user_question_id, UserStates.to_i(:regular)).flatten
+      @db.execute(<<~SQL, user_question_id, UserStates.to_i(:nonexistent)).flatten
         SELECT DISTINCT ur.reviewer FROM userreviews ur
         JOIN userquestions uq ON uq.id = ur.uqid
         JOIN users reviewer ON reviewer.id = ur.reviewer
-        WHERE ur.uqid = ? AND ur.reviewer <> uq.user AND reviewer.privlevel = ?
+        WHERE ur.uqid = ? AND ur.reviewer <> uq.user AND reviewer.privlevel <> ?
         ORDER BY ur.reviewer
       SQL
     end
@@ -429,12 +442,12 @@ module DBCollections
     end
 
     def for_user_question(user_question_id)
-      @db.execute(<<~SQL, user_question_id, UserStates.to_i(:regular)).map { |row| Review.new(*row) }
+      @db.execute(<<~SQL, user_question_id, UserStates.to_i(:nonexistent)).map { |row| Review.new(*row) }
         SELECT r.id, r.revid, r.grade, r.review FROM reviews r
         JOIN userreviews ur ON r.revid = ur.id
         JOIN userquestions uq ON uq.id = ur.uqid
         JOIN users reviewer ON reviewer.id = ur.reviewer
-        WHERE ur.uqid = ? AND ur.reviewer <> uq.user AND reviewer.privlevel = ?
+        WHERE ur.uqid = ? AND ur.reviewer <> uq.user AND reviewer.privlevel <> ?
       SQL
     end
 
@@ -535,12 +548,13 @@ module DBCollections
       JOIN userquestions uq ON u.id = uq.user
       JOIN answers a ON uq.id = a.uqid
       JOIN questions q ON q.id = uq.question
-      WHERE u.privlevel = ? AND uq.exam = ?
+      WHERE u.privlevel <> ? AND uq.exam = ?
       GROUP BY u.id
     SQL
 
     def answer_stats(exam_id)
-      @db.execute(ANSWER_STATS, UserStates.to_i(:regular), exam_id).map do |telegram_id, username, total, question_ids|
+      rows = @db.execute(ANSWER_STATS, UserStates.to_i(:nonexistent), exam_id)
+      rows.map do |telegram_id, username, total, question_ids|
         { telegram_id: telegram_id, username: username, total_answers: total,
           answered_questions: question_ids&.split(',')&.map(&:to_i) || [] }
       end
@@ -552,12 +566,13 @@ module DBCollections
       JOIN userreviews ur ON u.id = ur.reviewer
       JOIN reviews r ON ur.id = r.revid
       JOIN userquestions uq ON uq.id = ur.uqid
-      WHERE u.privlevel = ? AND uq.exam = ?
+      WHERE u.privlevel <> ? AND uq.exam = ?
       GROUP BY u.id
     SQL
 
     def review_stats(exam_id)
-      @db.execute(REVIEW_STATS, UserStates.to_i(:regular), exam_id).map do |telegram_id, username, total, answer_ids|
+      rows = @db.execute(REVIEW_STATS, UserStates.to_i(:nonexistent), exam_id)
+      rows.map do |telegram_id, username, total, answer_ids|
         { telegram_id: telegram_id, username: username, total_reviews: total,
           reviewed_answers: answer_ids&.split(',')&.map(&:to_i) || [] }
       end

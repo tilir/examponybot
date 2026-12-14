@@ -47,19 +47,16 @@ describe Handler::Command do
 
   it 'registers next users as regular' do
     dbl.users.bootstrap_administrator(tguser.id)
+    dbl.exams.create('exam')
     mock_api = Minitest::Mock.new
-
-    mock_api.expect(:send_message, nil) do |h|
-      h[:chat_id] == tguser.id && h[:text].include?('added')
-    end
-    Handler::PrivilegedCommand.new(mock_api, tguser, dbl).addexam
 
     tguser2 = OpenStruct.new(id: 456, username: 'second')
 
     mock_api.expect(:send_message, nil) do |h|
       h[:chat_id] == tguser2.id && h[:text].include?('XXX')
     end
-    Handler::Command.new(mock_api, tguser2, dbl).register('XXX')
+    session = Handler::Session.new('exam')
+    Handler::NonPrivilegedCommand.new(mock_api, tguser2, dbl, session: session).register('XXX')
 
     dbuser = dbl.users.find_by_telegram_id(tguser2.id)
 
@@ -109,7 +106,8 @@ describe Handler::Command do
     mock_api = Minitest::Mock.new
     mock_api.expect(:send_message, nil, chat_id: 123, text: 'User 123 name changed from user to New Name')
 
-    cmd = Handler::Command.new(mock_api, tguser, dbl)
+    session = Handler::Session.new(exam.name)
+    cmd = Handler::NonPrivilegedCommand.new(mock_api, tguser, dbl, session: session)
     cmd.register('New Name')
 
     mock_api.verify
@@ -130,6 +128,8 @@ describe 'Resending assigned questions' do
     @student_record = @db.users.upsert(telegram_id: @student.id, level: :regular, name: 'Иван Петров')
     @exam = @db.exams.create('exam')
     @db.memberships.join(@exam.id, @student_record.id)
+    run_command('/enterexam exam')
+    run_command('/enter exam', @student)
   end
 
   after do
@@ -169,6 +169,26 @@ describe 'Resending assigned questions' do
     assert_includes run_command('/resendquestions Иван Петров'), '200 : Question 1, variant 2: First question'
   end
 
+  it 'shows only the saved variants for the selected exam and replies only to the instructor' do
+    assign_variant(2, 1, 'Second question')
+    assign_variant(1, 2, 'First question')
+    other_exam = @db.exams.create('other')
+    @db.memberships.join(other_exam.id, @student_record.id)
+    question = @db.questions.upsert(exam_id: other_exam.id, number: 1, variant: 1, text: 'Other exam question')
+    @db.user_questions.assign(exam_id: other_exam.id, user_id: @student_record.id, question_id: question.id)
+    @db.execute('PRAGMA query_only = ON')
+
+    expected = <<~TEXT
+      100 : Assigned questions for Иван Петров (200)
+      Question 1, variant 2: First question
+      Question 2, variant 1: Second question
+    TEXT
+
+    assert_equal expected, run_command('/questionsof 200')
+    assert_equal expected, run_command('/questionsof Иван Петров')
+    assert_includes run_command('/questionsof 200', @student), 'Unknown command /questionsof'
+  end
+
   it 'asks for an ID when several students have the same registered name' do
     assign_variant(1, 2, 'First question')
     other = @db.users.upsert(telegram_id: 300, level: :regular, name: @student_record.username)
@@ -179,8 +199,8 @@ describe 'Resending assigned questions' do
   end
 
   it 'reports missing students and assignments' do
-    assert_equal "100 : No regular student found for \"999\"\n", run_command('/resendquestions 999')
-    assert_equal "100 : No regular student found for \"100\"\n", run_command('/resendquestions 100')
+    assert_equal "100 : No student found in this exam for \"999\"\n", run_command('/resendquestions 999')
+    assert_equal "100 : No student found in this exam for \"100\"\n", run_command('/resendquestions 100')
     assert_equal "100 : No assigned questions for Иван Петров (200)\n", run_command('/resendquestions 200')
   end
 
