@@ -110,6 +110,31 @@ module Schema
       grade INTEGER,
       review TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS exam_question_banks (
+      exam INTEGER PRIMARY KEY REFERENCES exams(id) ON DELETE CASCADE,
+      question_count INTEGER NOT NULL CHECK (question_count >= 0),
+      registration_closed INTEGER NOT NULL DEFAULT 0 CHECK (registration_closed IN (0, 1))
+    );
+
+    CREATE TABLE IF NOT EXISTS deliveries (
+      id INTEGER PRIMARY KEY,
+      exam INTEGER NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
+      stage INTEGER NOT NULL,
+      chat_id INTEGER NOT NULL,
+      body TEXT NOT NULL,
+      retry_after INTEGER NOT NULL DEFAULT 0,
+      sent INTEGER NOT NULL DEFAULT 0 CHECK (sent IN (0, 1))
+    );
+    CREATE INDEX IF NOT EXISTS pending_deliveries ON deliveries (exam, stage, sent, id);
+
+    INSERT OR IGNORE INTO exam_question_banks (exam, question_count, registration_closed)
+      SELECT e.id, COALESCE((SELECT MAX(number) FROM questions), 0),
+        CASE WHEN e.state IN (2, 3) OR EXISTS (
+          SELECT 1 FROM userreviews ur JOIN userquestions uq ON uq.id = ur.uqid WHERE uq.exam = e.id
+        ) THEN 1 ELSE 0 END
+      FROM exams e
+      WHERE e.state <> 0 OR EXISTS (SELECT 1 FROM userquestions uq WHERE uq.exam = e.id);
     SQL
   end
 
@@ -122,6 +147,8 @@ module Schema
       answers
       userreviews
       reviews
+      exam_question_banks
+      deliveries
     ]
 
     result = String.new

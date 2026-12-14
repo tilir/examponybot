@@ -18,7 +18,7 @@ DB_PATH = 'smoke.db'
 
 module PonyBotTestHelper
   def setup_test_env
-    @handler = Handler.new(DB_PATH)
+    @handler = Handler.new(DB_PATH, admin_id: 167_346_988)
     @dbl = @handler.dbl
     @api = PseudoApi.new
     @prepod = PseudoTGUser.new(167_346_988, 'Tilir')
@@ -31,6 +31,7 @@ module PonyBotTestHelper
   end
 
   def cleanup_test_env
+    @handler.shutdown
     FileUtils.rm_f(DB_PATH)
   end
 

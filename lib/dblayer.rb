@@ -18,6 +18,7 @@ class DBLayer
   def initialize(dbname)
     @dbname = dbname
     setup_database
+    initialize_collections
   end
 
   def clear_all!
@@ -56,7 +57,14 @@ class DBLayer
     log_database_contents @db if @db
   end
 
-  attr_reader :users, :questions, :exams, :user_questions, :answers, :review_assignments, :reviews, :reports
+  attr_reader :users, :questions, :exams, :user_questions, :answers, :review_assignments, :reviews, :reports,
+              :deliveries
+
+  def reload
+    raise ArgumentError, 'Cannot reload an in-memory database' if in_memory_db?
+
+    reconnect_database
+  end
 
   def close
     @db&.close
@@ -65,23 +73,26 @@ class DBLayer
   private
 
   def setup_database
-    @db = SQLite3::Database.new(@dbname)
-    @db.results_as_hash = false
-    create_schema(@db)
-    initialize_collections
+    replacement = SQLite3::Database.new(@dbname)
+    replacement.results_as_hash = false
+    replacement.execute('PRAGMA foreign_keys = ON')
+    replacement.transaction(:immediate) { create_schema(replacement) }
+    @db = replacement
+  rescue StandardError
+    replacement&.close
+    raise
   end
 
   def reconnect_database
-    @db&.close
+    previous = @db
     setup_database
+    previous&.close
   end
 
   def clear_tables
     transaction do
-      execute('PRAGMA foreign_keys = OFF')
-      user_tables.each { |table| execute("DELETE FROM #{table}") }
-      execute('DELETE FROM sqlite_sequence')
-      execute('PRAGMA foreign_keys = ON')
+      execute('PRAGMA defer_foreign_keys = ON')
+      user_tables.each { |table| execute("DELETE FROM \"#{table.gsub('"', '""')}\"") }
     end
   end
 
@@ -104,6 +115,7 @@ class DBLayer
     @review_assignments = DBCollections::ReviewAssignments.new(self)
     @reviews = DBCollections::Reviews.new(self)
     @reports = DBCollections::ExamReports.new(self)
+    @deliveries = DBCollections::Deliveries.new(self)
   end
 
   def safe_sql

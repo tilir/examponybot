@@ -36,6 +36,10 @@ module DBCollections
          .map { |row| User.new(*row) }
     end
 
+    def administrator?
+      @db.get_first_value('SELECT 1 FROM users WHERE privlevel = ? LIMIT 1', UserStates.to_i(:privileged)) == 1
+    end
+
     def find_by_telegram_id(telegram_id)
       row = @db.get_first_row('SELECT id, userid, username, privlevel FROM users WHERE userid = ?', telegram_id)
       User.new(*row) if row
@@ -124,6 +128,8 @@ module DBCollections
       raise ArgumentError, 'number, variant and text must be provided' if number.nil? || variant.nil? || text.nil?
 
       @db.transaction(:immediate) do
+        raise ArgumentError, 'The question bank is frozen' if frozen_bank?
+
         if find_by_number_and_variant(number, variant)
           @db.execute('UPDATE questions SET question = ? WHERE number = ? AND variant = ?', text, number, variant)
         else
@@ -131,6 +137,18 @@ module DBCollections
         end
         find_by_number_and_variant(number, variant)
       end
+    end
+
+    def frozen_bank?
+      @db.get_first_value('SELECT 1 FROM exam_question_banks LIMIT 1') == 1
+    end
+
+    def valid_count
+      groups = group_by(&:number)
+      return unless groups.any? && groups.keys.sort == (1..groups.size).to_a
+
+      variants = (1..groups.fetch(1).size).to_a
+      groups.size if groups.values.all? { |questions| questions.map(&:variant).sort == variants }
     end
 
     def n_questions
@@ -173,6 +191,22 @@ module DBCollections
         row = @db.get_first_row('SELECT id, state, name FROM exams WHERE id = ?', id)
         Exam.new(*row) if row
       end
+    end
+
+    def freeze_questions(id, count)
+      @db.execute('INSERT OR IGNORE INTO exam_question_banks (exam, question_count) VALUES (?, ?)', id, count)
+    end
+
+    def question_count(id)
+      @db.get_first_value('SELECT question_count FROM exam_question_banks WHERE exam = ?', id)
+    end
+
+    def close_registration(id)
+      @db.execute('UPDATE exam_question_banks SET registration_closed = 1 WHERE exam = ?', id)
+    end
+
+    def registration_closed?(id)
+      @db.get_first_value('SELECT registration_closed FROM exam_question_banks WHERE exam = ?', id) == 1
     end
   end
 
@@ -251,10 +285,12 @@ module DBCollections
     end
 
     def users_with_answers
-      @db.execute(<<~SQL).map { |row| User.new(*row) }
+      @db.execute(<<~SQL, UserStates.to_i(:regular)).map { |row| User.new(*row) }
         SELECT DISTINCT u.id, u.userid, u.username, u.privlevel FROM users u
         JOIN userquestions uq ON u.id = uq.user
         JOIN answers a ON uq.id = a.uqid
+        WHERE u.privlevel = ?
+        ORDER BY u.id
       SQL
     end
   end
@@ -267,21 +303,34 @@ module DBCollections
     def assign(reviewer_id:, user_question_id:)
       query = 'SELECT id, reviewer, uqid FROM userreviews WHERE reviewer = ? AND uqid = ?'
       @db.transaction(:immediate) do
+        author_id = @db.get_first_value('SELECT user FROM userquestions WHERE id = ?', user_question_id)
+        raise ArgumentError, 'A student cannot review their own answer' if author_id == reviewer_id
+
         row = @db.get_first_row(query, reviewer_id, user_question_id)
-        unless row
-          @db.execute('INSERT INTO userreviews (reviewer, uqid) VALUES (?, ?)', reviewer_id, user_question_id)
-          row = @db.get_first_row(query, reviewer_id, user_question_id)
-        end
-        ReviewAssignment.new(*row)
+        next ReviewAssignment.new(*row) if row
+
+        @db.execute('INSERT INTO userreviews (reviewer, uqid) VALUES (?, ?)', reviewer_id, user_question_id)
+        ReviewAssignment.new(*@db.get_first_row(query, reviewer_id, user_question_id))
       end
     end
 
     def find_for_reviewer(id, reviewer_id:)
-      row = @db.get_first_row(
-        'SELECT id, reviewer, uqid FROM userreviews WHERE id = ? AND reviewer = ?',
-        id, reviewer_id
-      )
+      row = @db.get_first_row(<<~SQL, id, reviewer_id)
+        SELECT ur.id, ur.reviewer, ur.uqid FROM userreviews ur
+        JOIN userquestions uq ON uq.id = ur.uqid
+        WHERE ur.id = ? AND ur.reviewer = ? AND ur.reviewer <> uq.user
+      SQL
       ReviewAssignment.new(*row) if row
+    end
+
+    def reviewers_for_question(user_question_id)
+      @db.execute(<<~SQL, user_question_id, UserStates.to_i(:regular)).flatten
+        SELECT DISTINCT ur.reviewer FROM userreviews ur
+        JOIN userquestions uq ON uq.id = ur.uqid
+        JOIN users reviewer ON reviewer.id = ur.reviewer
+        WHERE ur.uqid = ? AND ur.reviewer <> uq.user AND reviewer.privlevel = ?
+        ORDER BY ur.reviewer
+      SQL
     end
 
     def for_reviewer(reviewer_id)
@@ -290,7 +339,11 @@ module DBCollections
     end
 
     def count_for_reviewer(reviewer_id)
-      @db.get_first_value('SELECT COUNT(*) FROM userreviews WHERE reviewer = ?', reviewer_id)
+      @db.get_first_value(<<~SQL, reviewer_id)
+        SELECT COUNT(*) FROM userreviews ur
+        JOIN userquestions uq ON uq.id = ur.uqid
+        WHERE ur.reviewer = ? AND ur.reviewer <> uq.user
+      SQL
     end
   end
 
@@ -317,10 +370,12 @@ module DBCollections
     end
 
     def for_user_question(user_question_id)
-      @db.execute(<<~SQL, user_question_id).map { |row| Review.new(*row) }
+      @db.execute(<<~SQL, user_question_id, UserStates.to_i(:regular)).map { |row| Review.new(*row) }
         SELECT r.id, r.revid, r.grade, r.review FROM reviews r
         JOIN userreviews ur ON r.revid = ur.id
-        WHERE ur.uqid = ?
+        JOIN userquestions uq ON uq.id = ur.uqid
+        JOIN users reviewer ON reviewer.id = ur.reviewer
+        WHERE ur.uqid = ? AND ur.reviewer <> uq.user AND reviewer.privlevel = ?
       SQL
     end
 
@@ -336,8 +391,57 @@ module DBCollections
       @db.get_first_value(<<~SQL, reviewer_id)
         SELECT COUNT(r.id) FROM reviews r
         JOIN userreviews ur ON r.revid = ur.id
-        WHERE ur.reviewer = ?
+        JOIN userquestions uq ON uq.id = ur.uqid
+        WHERE ur.reviewer = ? AND ur.reviewer <> uq.user
       SQL
+    end
+  end
+
+  class Deliveries
+    def initialize(db)
+      @db = db
+    end
+
+    def enqueue(exam_id, stage, chat_id, body)
+      @db.execute('INSERT INTO deliveries (exam, stage, chat_id, body) VALUES (?, ?, ?, ?)',
+                  exam_id, ExamStates.to_i(stage), chat_id, body)
+    end
+
+    def pending(exam_id, stage, chat_id: nil)
+      @db.execute(<<~SQL, exam_id, ExamStates.to_i(stage), chat_id, chat_id)
+        SELECT id, chat_id, body FROM deliveries
+        WHERE exam = ? AND stage = ? AND sent = 0 AND (? IS NULL OR chat_id = ?)
+        ORDER BY id
+      SQL
+    end
+
+    def pending_count(exam_id, stage, chat_id: nil)
+      @db.get_first_value(<<~SQL, exam_id, ExamStates.to_i(stage), chat_id, chat_id)
+        SELECT COUNT(*) FROM deliveries
+        WHERE exam = ? AND stage = ? AND sent = 0 AND (? IS NULL OR chat_id = ?)
+      SQL
+    end
+
+    def planned?(exam_id, stage)
+      @db.get_first_value('SELECT 1 FROM deliveries WHERE exam = ? AND stage = ? LIMIT 1',
+                          exam_id, ExamStates.to_i(stage)) == 1
+    end
+
+    def wait_until(exam_id, stage)
+      @db.get_first_value('SELECT MAX(retry_after) FROM deliveries WHERE exam = ? AND stage = ? AND sent = 0',
+                          exam_id, ExamStates.to_i(stage)).to_i
+    end
+
+    def sent(id)
+      @db.execute('UPDATE deliveries SET sent = 1 WHERE id = ?', id)
+    end
+
+    def defer(id, until_time)
+      @db.execute('UPDATE deliveries SET retry_after = ? WHERE id = ?', until_time, id)
+    end
+
+    def reset(exam_id, stage)
+      @db.execute('DELETE FROM deliveries WHERE exam = ? AND stage = ?', exam_id, ExamStates.to_i(stage))
     end
   end
 

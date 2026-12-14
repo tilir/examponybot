@@ -29,6 +29,12 @@ def parse_options
       options[:dbname] = v
     end
 
+    opts.on('--admin-id ID', 'Telegram ID authorized to register the first instructor.') do |id|
+      raise OptionParser::InvalidArgument, 'expected a numeric Telegram ID' unless id.match?(/\A[1-9][0-9]{0,15}\z/)
+
+      options[:admin_id] = id.to_i
+    end
+
     opts.on('-v', '--[no-]verbose', 'Log incoming commands and diagnostics.') do |v|
       options[:verbose] = v
     end
@@ -49,38 +55,31 @@ def main
   STDERR.sync = true
   options = parse_options
   Logger.set_verbose options[:verbose]
-  Handler.new(options[:dbname]) do |handler|
+  Handler.new(options[:dbname], admin_id: options[:admin_id]) do |handler|
+    unless options[:admin_id] || handler.dbl.users.administrator?
+      abort 'Specify --admin-id ID to initialize the instructor for this database'
+    end
+
     finish = false
-    first = true
     Telegram::Bot::Client.run(options[:token]) do |bot|
       api = LoggedTelegramApi.new(bot.api)
       loop do
         begin
           bot.listen do |event|
-            next unless event.is_a?(Telegram::Bot::Types::Message)
+            next unless event.is_a?(Telegram::Bot::Types::Message) && event.from && event.chat.type == 'private'
 
             begin
               finish = handler.process_message(api, event)
-              break if finish && !first
+              break if finish
             rescue Telegram::Bot::Exceptions::ResponseError => e
-              if e.respond_to?(:error_code) && e.error_code == 403
-                Logger.error("Telegram 403 for user_id=#{event.from&.id}: #{e.message}")
-                next
-              end
-
-              Logger.error("Telegram API error: #{e.message}")
-              Logger.error("Telegram API response: #{e.response}") if e.respond_to?(:response)
-              next
+              Logger.error("Telegram API error #{e.error_code} for user #{event.from.id}")
             rescue StandardError => e
-              Logger.error("Unhandled error while processing update: #{e.class}: #{e.message}")
-              Logger.error(e.backtrace.join("\n"))
-              next
-            ensure
-              first = false
+              Logger.error("Unhandled error while processing update: #{e.class}")
+              Logger.print(e.backtrace&.join("\n"))
             end
           end
 
-          break if finish && !first
+          break if finish
 
         rescue Faraday::SSLError,
                Faraday::ConnectionFailed,

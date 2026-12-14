@@ -45,12 +45,12 @@ bundle install
 If your system provides Bundler as `bundle3.3`, use that command in place of
 `bundle` in the examples.
 
-Get a Telegram bot token from `@BotFather`. Start the bot with a new database,
-replacing `YOUR_BOT_TOKEN` with your token. The default database is `exam.db`
-in the current directory.
+Get a Telegram bot token from `@BotFather`. For a new database, supply the
+instructor's numeric Telegram user ID as `--admin-id`. The default database
+is `exam.db` in the current directory.
 
 ```bash
-bundle exec ruby ponybot.rb --token YOUR_BOT_TOKEN --database exam.db
+bundle exec ruby ponybot.rb --token YOUR_BOT_TOKEN --database exam.db --admin-id YOUR_TELEGRAM_ID
 ```
 
 The bot logs each outgoing Telegram message to the console as soon as Telegram
@@ -62,16 +62,17 @@ up to twice. Persistent TLS failures are logged and processing continues.
 Use `--verbose` to also see incoming commands and diagnostics.
 
 Open a private chat with the bot using the instructor's Telegram account and
-send `/register First Last`. The first user to register in an empty database
-becomes the administrator. Send `/addexam` and add questions before inviting
-students.
+send `/register First Last`. Only the configured ID can register the first
+instructor. A database with an existing instructor can be reopened without
+`--admin-id`. Send `/addexam` and add questions before inviting students.
 
 ## Preparing questions
 
 Add questions in the chat with `/addquestion question_number variant_number text`.
 Number questions and variants consecutively, starting at 1. Each question
 must have the same number of variants. Reusing the same question and variant
-numbers replaces the question text.
+numbers replaces the question text before the exam starts. The first successful
+`/startexam` validates and freezes the bank for the lifetime of the exam.
 
 ```text
 /addquestion 1 1 Explain how binary search works.
@@ -94,18 +95,17 @@ file](test/example_exam.txt).
 bundle exec ruby ponymaker.rb --file test/example_exam.txt --output exam.db
 ```
 
-When importing into a new database, the script registers the Telegram ID
-specified in [ponymaker.rb](ponymaker.rb) as the administrator. To prepare
-a database for another instructor, set their Telegram ID in the script
-before importing. After the import, start the bot with the imported database
-and send `/addexam` from the instructor's account.
+The importer validates and writes the bank in one transaction. It reports the
+number of variants written and preserves existing users and question IDs.
+After importing into a new database, start the bot with `--admin-id`, register
+the instructor, and send `/addexam`.
 
 ## Running an exam
 
-1. **Register students.** After the instructor sends `/addexam`, students
-   send `/register First Last` in a private chat with the bot. Students who
-   register while the bot is accepting answers receive their questions
-   immediately.
+1. **Register students.** After the instructor sends `/addexam`, any Telegram
+   account can send `/register First Last` in a private chat with the bot.
+   Students who register during the answer phase receive their questions.
+   The first successful `/startreview` closes registration for that exam.
 2. **Collect answers.** The instructor sends `/startexam`. The bot sends
    questions to registered students. A student can submit an answer with
    `/answer 1 Answer text`, for example. Submitting again replaces the
@@ -123,8 +123,19 @@ and send `/addexam` from the instructor's account.
    rounds the review scores for each answer, divides the sum by the total
    number of exam questions, and rounds the result. Unanswered questions
    and answers with no reviews contribute zero points.
-5. **Stop the exam.** The instructor sends `/stopexam` to stop the exam
-   and reopen registration. Use a new database file for the next exam.
+5. **Stop the exam.** The instructor sends `/stopexam` to stop the exam.
+   Use a new database file for the next exam.
+
+The bot saves assignments and queues messages in SQLite before sending them.
+If delivery fails, `/retrydeliveries` resumes the current stage's pending
+messages, including after a restart. Telegram rate limits may delay a retry.
+If the bot stops after Telegram accepts a message but before SQLite records
+the acknowledgement, retrying may deliver that message again.
+`/startreview` and `/setgrades` pause when the current stage has pending
+messages. The instructor can explicitly advance with `/startreview force`
+or `/setgrades force`.
+For an exam left in review by an older version, `/startreview` can rebuild
+the delivery queue and retain valid review assignments.
 
 ### Commands for students
 
@@ -141,6 +152,7 @@ and send `/addexam` from the instructor's account.
 | --- | --- |
 | `/users` | Lists users and their Telegram IDs |
 | `/resendquestions ID` or `/resendquestions First Last` | Resends a student's assigned question variants |
+| `/retrydeliveries` | Retries pending messages for the current stage |
 | `/answerstat`, `/reviewstat` | Shows answer and review statistics |
 | `/answersof ID` | Shows a student's answers |
 | `/reviewsof ID` | Shows the reviews a student wrote |

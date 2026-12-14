@@ -11,7 +11,7 @@
 require 'bundler/setup'
 require 'optparse'
 require_relative 'lib/importer'
-require_relative 'lib/pseudoapi'
+require_relative 'lib/dblayer'
 
 options = {}
 OptionParser.new do |opts|
@@ -31,21 +31,12 @@ unless options[:file] && options[:db]
   exit 1
 end
 
-handler = Handler.new(options[:db])
-api = PseudoApi.new
-prepod = PseudoTGUser.new(167_346_988, 'Tilir')
-chat = PseudoChat.new(1)
-
-register_event = PseudoMessage.new(prepod, chat, '/register')
-handler.process_message(api, register_event)
-
-importer = QuestionImporter.new(
-  filename: options[:file],
-  handler: handler,
-  api: api,
-  prepod: prepod,
-  chat: chat
-)
-
-importer.import!
-puts "Import done: #{options[:db]}"
+begin
+  db = DBLayer.new(options[:db])
+  imported = QuestionImporter.new(filename: options[:file], db: db).import!
+  puts "Imported #{imported} question variants into #{options[:db]}"
+rescue ArgumentError, DBLayerError, SQLite3::Exception, SystemCallError => e
+  abort "Import failed: #{e.message}"
+ensure
+  db&.close
+end

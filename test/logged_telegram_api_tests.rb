@@ -19,7 +19,7 @@ describe LoggedTelegramApi do
   end
 
   it 'logs registration and question messages with their destination in normal mode' do
-    handler = Handler.new(':memory:')
+    handler = Handler.new(':memory:', admin_id: 100)
     api = LoggedTelegramApi.new(PseudoApi.new)
     teacher = PseudoTGUser.new(100, 'Teacher')
     student = PseudoTGUser.new(200, 'Student')
@@ -102,7 +102,7 @@ describe LoggedTelegramApi do
   end
 
   it 'continues sending questions to other students after exhausting TLS retries' do
-    handler = Handler.new(':memory:')
+    handler = Handler.new(':memory:', admin_id: 100)
     telegram = PseudoApi.new
     api = LoggedTelegramApi.new(telegram)
     teacher = PseudoTGUser.new(100, 'Teacher')
@@ -127,7 +127,7 @@ describe LoggedTelegramApi do
       end
     end
 
-    assert_equal([100, 200, 200, 200, 300], requests.map { |message| message[:chat_id] })
+    assert_equal([100, 200, 200, 200, 300, 100], requests.map { |message| message[:chat_id] })
     assert_includes stdout, 'Telegram sent to chat 300: message "Question 1, variant 1: Explain binary search."'
     refute_includes stdout, 'Telegram sent to chat 200'
     assert_includes stderr, 'Telegram send failed for chat 200: Faraday::SSLError - SSL_connect'

@@ -23,6 +23,7 @@ test_files = [
   'test/dbstructure/review_tests.rb',
   'test/dbstructure/user_tests.rb',
   'test/handlers/command_tests.rb',
+  'test/exam_workflow_tests.rb',
   'test/logged_telegram_api_tests.rb'
 ]
 

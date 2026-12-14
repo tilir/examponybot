@@ -7,9 +7,9 @@ instructor and student workflows.
 ## Code map
 
 - `ponybot.rb` starts the Telegram client. `lib/handlers.rb` handles commands
-  and exam workflows.
-- `ponymaker.rb` imports questions offline through `lib/importer.rb`. The
-  importer uses the same `/addquestion` handler as the bot.
+  and exam workflows. Each role declares an explicit list of Telegram commands.
+- `ponymaker.rb` imports questions offline through `lib/importer.rb`. Both
+  the importer and `/addquestion` use the question collection.
 - `lib/dblayer.rb` owns the SQLite connection and transactions.
   `lib/dbcollections.rb` holds queries and writes. `lib/dbstructure.rb`
   defines records with no database access.
@@ -18,6 +18,8 @@ instructor and student workflows.
 - `lib/logged_telegram_api.rb` logs outgoing messages with the destination chat
   ID after Telegram accepts the send. `--verbose` adds incoming command logs
   and diagnostics. Keep bot tokens out of logs.
+- `lib/exam_deliveries.rb` sends queued exam messages. Prepare assignments
+  and queue their notifications in one transaction before calling Telegram.
 
 ## Development and verification
 

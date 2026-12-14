@@ -9,6 +9,7 @@
 
 require 'faraday'
 require_relative 'logger'
+require_relative 'telegram_text'
 
 class LoggedTelegramApi
   HANDSHAKE_RETRY_DELAYS = [0.25, 0.5].freeze
@@ -18,8 +19,13 @@ class LoggedTelegramApi
   end
 
   def send_message(chat_id:, text:, **options)
-    log_send(chat_id, "message #{text.inspect}") do
-      @api.send_message(chat_id: chat_id, text: text, **options)
+    TelegramText.chunks(text).reduce(nil) do |_, part|
+      response = log_send(chat_id, "message #{part.inspect}") do
+        @api.send_message(chat_id: chat_id, text: part, **options)
+      end
+      break unless response
+
+      response
     end
   end
 

@@ -26,10 +26,10 @@ describe Handler::Command do
     dbl.clear_all! if dbl.respond_to?(:clear_all!)
   end
 
-  it 'registers the first user as privileged' do
+  it 'registers the configured instructor as privileged' do
     assert_predicate dbl.users, :empty?
     mock_api = Minitest::Mock.new
-    cmd = Handler::Command.new(mock_api, tguser, dbl)
+    cmd = Handler::Command.new(mock_api, tguser, dbl, admin_id: tguser.id)
     mock_api.expect(:send_message, nil) do |h|
       # puts ""
       # puts "+++ #{h[:text]}"
@@ -50,7 +50,7 @@ describe Handler::Command do
     mock_api.expect(:send_message, nil) do |h|
       h[:chat_id] == tguser.id && h[:text].include?('First')
     end
-    Handler::Command.new(mock_api, tguser, dbl).register('First')
+    Handler::Command.new(mock_api, tguser, dbl, admin_id: tguser.id).register('First')
 
     mock_api.expect(:send_message, nil) do |h|
       h[:chat_id] == tguser.id && h[:text].include?('added')
@@ -77,7 +77,7 @@ describe Handler::Command do
       h[:chat_id] == 123 && h[:text].include?('testuser')
     end
 
-    cmd = Handler::Command.new(mock_api, tguser, dbl)
+    cmd = Handler::Command.new(mock_api, tguser, dbl, admin_id: tguser.id)
     cmd.register
 
     assert_equal 'testuser', dbl.users.find_by_telegram_id(tguser.id).username
@@ -91,7 +91,7 @@ describe Handler::Command do
       h[:chat_id] == 123 && h[:text].include?('123')
     end
 
-    cmd = Handler::Command.new(mock_api, tguser_no_username, dbl)
+    cmd = Handler::Command.new(mock_api, tguser_no_username, dbl, admin_id: tguser_no_username.id)
     cmd.register
 
     assert_equal '123', dbl.users.find_by_telegram_id(tguser.id).username
@@ -101,6 +101,7 @@ describe Handler::Command do
   it 'changes an existing student name without drawing a new variant during the exam' do
     exam = dbl.exams.create('exam')
     dbl.exams.set_state(exam.id, :answering)
+    dbl.users.upsert(telegram_id: 100, level: :privileged, name: 'Teacher')
     user = dbl.users.upsert(telegram_id: 123, level: :regular, name: 'user')
     dbl.questions.upsert(number: 1, variant: 1, text: 'Q1')
     original = dbl.questions.upsert(number: 1, variant: 2, text: 'Q2')
@@ -108,7 +109,7 @@ describe Handler::Command do
     mock_api = Minitest::Mock.new
     mock_api.expect(:send_message, nil, chat_id: 123, text: 'User 123 name changed from user to New Name')
 
-    cmd = Handler::Command.new(mock_api, tguser, dbl)
+    cmd = Handler::Command.new(mock_api, tguser, dbl, admin_id: tguser.id)
     cmd.register('New Name')
 
     mock_api.verify

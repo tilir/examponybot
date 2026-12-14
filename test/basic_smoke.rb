@@ -78,13 +78,7 @@ describe 'Smoke' do
 
     # import exam
     exam_path = File.expand_path('example_exam.txt', __dir__)
-    importer = QuestionImporter.new(
-      filename: exam_path,
-      handler: @handler,
-      api: @api,
-      prepod: @prepod,
-      chat: @chat
-    )
+    importer = QuestionImporter.new(filename: exam_path, db: @dbl)
     importer.import!
 
     # Verify imported questions
